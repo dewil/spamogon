@@ -1,0 +1,88 @@
+"""Тестовые дубли: gateway и инъектируемые проверки детекции."""
+
+from __future__ import annotations
+
+from spamogon.detection.llm import LlmVerdict
+from spamogon.gateway import BanOutcome
+
+
+class FakeGateway:
+    def __init__(self, ban_ok=True, delete_ok=True, unban_ok=True, forward_ok=True,
+                 ban_outcome=None, topic_ok=True):
+        self.ban_ok = ban_ok
+        self.delete_ok = delete_ok
+        self.unban_ok = unban_ok
+        self.forward_ok = forward_ok
+        self.topic_ok = topic_ok
+        # ban_outcome, если задан, важнее ban_ok - им тесты выражают flood (429).
+        self.ban_outcome = ban_outcome
+        self.deleted: list[tuple[int, int]] = []
+        self.banned: list[tuple[int, int]] = []
+        self.unbanned: list[tuple[int, int]] = []
+        self.reports: list[dict] = []
+        self.notices: list[dict] = []
+        self.topic_messages: list[dict] = []
+        self.created_topics: list[str] = []
+        self.forwards: list[dict] = []
+        self._next_topic_id = 1000
+
+    async def delete_message(self, chat_id, message_id):
+        self.deleted.append((chat_id, message_id))
+        return self.delete_ok
+
+    async def ban_member(self, chat_id, user_id):
+        self.banned.append((chat_id, user_id))
+        if self.ban_outcome is not None:
+            return self.ban_outcome
+        return BanOutcome.OK if self.ban_ok else BanOutcome.FORBIDDEN
+
+    async def unban_member(self, chat_id, user_id):
+        self.unbanned.append((chat_id, user_id))
+        return self.unban_ok
+
+    async def send_report(self, topic_id, text, unban_target=None):
+        self.reports.append({"topic_id": topic_id, "text": text, "unban_target": unban_target})
+
+    async def send_notice(self, topic_id, text):
+        self.notices.append({"topic_id": topic_id, "text": text})
+
+    async def forward_to_topic(self, topic_id, from_chat_id, message_id):
+        self.forwards.append(
+            {"topic_id": topic_id, "from_chat_id": from_chat_id, "message_id": message_id}
+        )
+        return self.forward_ok
+
+    async def create_topic(self, title):
+        self.created_topics.append(title)
+        self._next_topic_id += 1
+        return self._next_topic_id
+
+    async def send_topic_message(self, topic_id, text, buttons=None):
+        self.topic_messages.append({"topic_id": topic_id, "text": text, "buttons": buttons})
+        return self.topic_ok
+
+
+def cas_result(value):
+    async def f(uid):
+        return value
+
+    return f
+
+
+def llm_result(verdict):
+    async def f(text, signals, system_prompt):
+        return verdict
+
+    return f
+
+
+def spam(reason="реклама"):
+    return llm_result(LlmVerdict(True, reason))
+
+
+def ham():
+    return llm_result(LlmVerdict(False, "ok"))
+
+
+def llm_down():
+    return llm_result(None)

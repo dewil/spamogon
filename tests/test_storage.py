@@ -1,0 +1,146 @@
+from spamogon.models import UserStatus
+
+
+def test_add_and_get_chat(storage):
+    storage.add_chat(chat_id=-100, topic_id=7, title="Мой чат")
+    chat = storage.get_chat(-100)
+    assert chat is not None
+    assert chat.topic_id == 7
+    assert chat.title == "Мой чат"
+    assert chat.watch is False
+    assert chat.llm_prompt is None
+
+
+def test_add_chat_watch_default_new_chat(storage):
+    # Новый чат с watch_default=True регистрируется в обучении.
+    storage.add_chat(chat_id=-100, topic_id=7, title="A", watch_default=True)
+    assert storage.get_chat(-100).watch is True
+
+
+def test_add_chat_watch_default_preserves_existing_mode(storage):
+    # Повторное добавление сохраняет прежний режим, а не сбрасывает в дефолт.
+    storage.add_chat(chat_id=-100, topic_id=7, title="A", watch_default=True)
+    storage.set_watch(-100, False)  # оператор перевёл в боевой
+    storage.add_chat(chat_id=-100, topic_id=7, title="A", watch_default=True)
+    assert storage.get_chat(-100).watch is False
+
+
+def test_get_chat_missing_returns_none(storage):
+    assert storage.get_chat(-999) is None
+
+
+def test_get_chat_by_topic(storage):
+    storage.add_chat(chat_id=-100, topic_id=7, title="A")
+    storage.add_chat(chat_id=-200, topic_id=9, title="B")
+    assert storage.get_chat_by_topic(9).chat_id == -200
+    assert storage.get_chat_by_topic(123) is None
+
+
+def test_list_and_delete_chat(storage):
+    storage.add_chat(chat_id=-100, topic_id=7, title="A")
+    storage.add_chat(chat_id=-200, topic_id=9, title="B")
+    assert {c.chat_id for c in storage.list_chats()} == {-100, -200}
+    storage.delete_chat(-100)
+    assert {c.chat_id for c in storage.list_chats()} == {-200}
+
+
+def test_set_watch_and_prompt(storage):
+    storage.add_chat(chat_id=-100, topic_id=7, title="A")
+    storage.set_watch(-100, True)
+    assert storage.get_chat(-100).watch is True
+    storage.set_watch(-100, False)
+    assert storage.get_chat(-100).watch is False
+    storage.set_prompt(-100, "обменники - спам")
+    assert storage.get_chat(-100).llm_prompt == "обменники - спам"
+
+
+def test_new_user_defaults_to_newcomer(storage):
+    u = storage.get_or_create_user(-100, 5)
+    assert u.status == UserStatus.NEWCOMER
+    assert u.msg_count == 0
+
+
+def test_count_clean_message_approves_after_threshold(storage):
+    # threshold 3: after 3rd clean message -> approved
+    for expected in (1, 2, 3):
+        count, approved = storage.count_clean_message(-100, 5, threshold=3)
+        assert count == expected
+    assert approved is True
+    assert storage.get_or_create_user(-100, 5).status == UserStatus.APPROVED
+
+
+def test_count_clean_below_threshold_not_approved(storage):
+    count, approved = storage.count_clean_message(-100, 5, threshold=3)
+    assert count == 1
+    assert approved is False
+
+
+def test_count_clean_does_not_resurrect_banned_user(storage):
+    # B1: поздняя ham-ветка (достигает порога) не должна перезаписывать
+    # banned -> approved, если конкурентная spam-ветка уже забанила.
+    storage.count_clean_message(-100, 5, threshold=3)  # 1
+    storage.count_clean_message(-100, 5, threshold=3)  # 2
+    storage.ban_user(-100, 5)  # конкурентный spam забанил во время LLM
+    count, approved = storage.count_clean_message(-100, 5, threshold=3)  # была бы approve
+    assert storage.get_or_create_user(-100, 5).status == UserStatus.BANNED
+    assert approved is False
+
+
+def test_approve_and_ban_user(storage):
+    storage.approve_user(-100, 5)
+    assert storage.get_or_create_user(-100, 5).status == UserStatus.APPROVED
+    storage.ban_user(-100, 5)
+    assert storage.get_or_create_user(-100, 5).status == UserStatus.BANNED
+
+
+def test_stopwords_add_del_list_scoped_per_chat(storage):
+    storage.add_stopword(-100, "казино")
+    storage.add_stopword(-100, "ставки")
+    storage.add_stopword(-200, "обменник")
+    assert storage.list_stopwords(-100) == ["казино", "ставки"]
+    assert storage.list_stopwords(-200) == ["обменник"]
+    storage.del_stopword(-100, "казино")
+    assert storage.list_stopwords(-100) == ["ставки"]
+
+
+def test_add_stopword_idempotent(storage):
+    storage.add_stopword(-100, "казино")
+    storage.add_stopword(-100, "казино")
+    assert storage.list_stopwords(-100) == ["казино"]
+
+
+def test_stats_counts_by_kind_and_layer_and_window(storage):
+    storage.log_event(-100, user_id=1, kind="check", layer="llm", ts=1000)
+    storage.log_event(-100, user_id=1, kind="ban", layer="llm", ts=1000)
+    storage.log_event(-100, user_id=2, kind="check", layer="cas", ts=1000)
+    storage.log_event(-100, user_id=2, kind="ban", layer="cas", ts=1000)
+    storage.log_event(-100, user_id=3, kind="unban", layer=None, ts=1000)
+    storage.log_event(-100, user_id=4, kind="watch_detect", layer="llm", ts=1000)
+    # old event outside 7-day window
+    storage.log_event(-100, user_id=9, kind="ban", layer="llm", ts=1)
+    # event in another chat must not leak
+    storage.log_event(-200, user_id=1, kind="ban", layer="llm", ts=1000)
+
+    now = 1000 + 7 * 24 * 3600 - 1  # still inside window for ts=1000
+    s = storage.stats(-100, now=now, window_days=7)
+    assert s["all"]["checked"] == 2
+    assert s["all"]["bans"] == 3
+    assert s["all"]["bans_cas"] == 1
+    assert s["all"]["bans_llm"] == 2
+    assert s["all"]["unbans"] == 1
+    assert s["all"]["watch_detects"] == 1
+    # window excludes the ts=1 event
+    assert s["window"]["bans"] == 2
+    assert s["window"]["bans_llm"] == 1
+
+
+def test_persistence_survives_reopen(tmp_path):
+    from spamogon.storage import Storage
+
+    path = str(tmp_path / "s.db")
+    st = Storage.connect(path)
+    st.add_chat(chat_id=-100, topic_id=7, title="A")
+    st.close()
+    st2 = Storage.connect(path)
+    assert st2.get_chat(-100).title == "A"
+    st2.close()

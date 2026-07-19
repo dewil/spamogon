@@ -1,0 +1,346 @@
+import asyncio
+
+import pytest
+
+from spamogon.admin import Admin
+from spamogon.config import Config
+from tests.fakes import FakeGateway
+
+
+class SleepyGateway(FakeGateway):
+    """create_topic уступает управление - воспроизводит гонку двух /addchat."""
+
+    async def create_topic(self, title):
+        await asyncio.sleep(0)
+        return await super().create_topic(title)
+
+OWNER = 42
+GENERAL = 1  # топик "General" админ-чата
+
+CFG = Config(
+    bot_token="t",
+    admin_chat_id=-500,
+    owner_id=OWNER,
+    llm_base_url="http://llm",
+    llm_model="m",
+    llm_token="k",
+    newcomer_threshold=3,
+)
+
+
+@pytest.fixture
+def gw():
+    return FakeGateway()
+
+
+@pytest.fixture
+def admin(storage, gw):
+    return Admin(storage, gw, CFG)
+
+
+# --- US-001 -----------------------------------------------------------------
+
+
+async def test_addchat_registers_pending_and_creates_topic(storage, gw, admin):
+    storage.add_pending_chat(-100, "Мой чат")
+    await admin.addchat(issuer_id=OWNER, reply_topic=GENERAL)
+    assert gw.created_topics == ["Мой чат"]
+    chat = storage.get_chat(-100)
+    assert chat is not None and chat.title == "Мой чат"
+    # Новый чат регистрируется в обучении (watch): бот ещё не знает участников,
+    # в боевом мог бы забанить старожила, которого просто не видел. /watch off -
+    # оператор переводит в боевой, когда обкатал.
+    assert chat.watch is True
+    assert storage.list_pending_chats() == []  # больше не pending
+    assert "Мой чат" in gw.topic_messages[-1]["text"]
+
+
+async def test_help_lists_capabilities_and_commands(storage, gw, admin):
+    await admin.help(GENERAL)
+    text = gw.topic_messages[-1]["text"]
+    # интро о том, что бот делает, и ключевые команды каждой группы
+    assert "Спамогон" in text
+    for cmd in ("/addchat", "/chats", "/watch", "/stats", "/setprompt", "/report"):
+        assert cmd in text
+    assert "обучени" in text.lower()  # объясняет режим обучения
+
+
+async def test_addchat_mapping_survives_restart(storage, gw, admin):
+    storage.add_pending_chat(-100, "Чат")
+    await admin.addchat(issuer_id=OWNER, reply_topic=GENERAL)
+    topic_id = storage.get_chat(-100).topic_id
+    # маппинг chat_id<->topic_id читается обратно (переживает рестарт - он в БД)
+    assert storage.get_chat_by_topic(topic_id).chat_id == -100
+
+
+async def test_addchat_only_owner(storage, gw, admin):
+    storage.add_pending_chat(-100, "Чат")
+    await admin.addchat(issuer_id=999, reply_topic=GENERAL)
+    assert gw.created_topics == []
+    assert storage.get_chat(-100) is None
+    assert "владельц" in gw.topic_messages[-1]["text"].lower()
+
+
+async def test_addchat_no_pending_gives_hint(storage, gw, admin):
+    await admin.addchat(issuer_id=OWNER, reply_topic=GENERAL)
+    assert gw.created_topics == []
+    assert "нет новых чатов" in gw.topic_messages[-1]["text"].lower()
+
+
+async def test_addchat_idempotent_existing_chat_not_duplicated(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    storage.add_pending_chat(-100, "Чат")
+    await admin.addchat(issuer_id=OWNER, reply_topic=GENERAL)
+    assert gw.created_topics == []  # топик уже есть
+    assert storage.get_chat(-100).topic_id == 7
+
+
+async def test_chats_lists_modes(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Актив")
+    storage.add_chat(-200, topic_id=8, title="Обкатка")
+    storage.set_watch(-200, True)
+    await admin.list_chats(reply_topic=GENERAL)
+    text = gw.topic_messages[-1]["text"]
+    assert "Актив" in text and "active" in text
+    assert "Обкатка" in text and "watch" in text
+
+
+async def test_chats_empty(storage, gw, admin):
+    await admin.list_chats(reply_topic=GENERAL)
+    assert "нет подключенных" in gw.topic_messages[-1]["text"].lower()
+
+
+async def test_delchat_owner_removes_mapping(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    await admin.delchat(issuer_id=OWNER, chat_id=-100, reply_topic=GENERAL)
+    assert storage.get_chat(-100) is None
+
+
+async def test_delchat_only_owner(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    await admin.delchat(issuer_id=999, chat_id=-100, reply_topic=GENERAL)
+    assert storage.get_chat(-100) is not None
+
+
+async def test_delchat_returns_chat_to_pending(storage, gw, admin):
+    # C4: после /delchat чат снова доступен для привязки (бот всё ещё в нём,
+    # нового my_chat_member не будет) - возвращаем в pending.
+    storage.add_chat(-100, topic_id=7, title="Мой чат")
+    await admin.delchat(issuer_id=OWNER, chat_id=-100, reply_topic=GENERAL)
+    assert storage.get_chat(-100) is None
+    assert (-100, "Мой чат") in storage.list_pending_chats()
+
+
+async def test_addchat_race_creates_single_topic(storage):
+    # C4: два конкурентных /addchat не должны создавать два топика/orphan.
+    gw = SleepyGateway()
+    admin = Admin(storage, gw, CFG)
+    storage.add_pending_chat(-100, "Чат")
+    await asyncio.gather(
+        admin.addchat(issuer_id=OWNER, reply_topic=GENERAL),
+        admin.addchat(issuer_id=OWNER, reply_topic=GENERAL),
+    )
+    assert len(gw.created_topics) == 1
+    assert len(storage.list_chats()) == 1
+
+
+# --- US-002 -----------------------------------------------------------------
+
+
+async def test_watch_on_sets_flag_and_confirms_in_topic(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    await admin.watch(chat_id=-100, on=True)
+    assert storage.get_chat(-100).watch is True
+    assert gw.topic_messages[-1]["topic_id"] == 7
+    assert "watch" in gw.topic_messages[-1]["text"].lower()
+
+
+async def test_watch_off_returns_to_battle_mode(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    storage.set_watch(-100, True)
+    await admin.watch(chat_id=-100, on=False)
+    assert storage.get_chat(-100).watch is False
+    assert "боев" in gw.topic_messages[-1]["text"].lower()
+
+
+# --- US-005 -----------------------------------------------------------------
+
+
+async def test_unban_button_unbans_approves_and_notes_admin(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    storage.ban_user(-100, 555)
+    await admin.unban_button(chat_id=-100, user_id=555, admin_name="Петя")
+    assert gw.unbanned == [(-100, 555)]
+    assert storage.get_or_create_user(-100, 555).status.value == "approved"
+    note = gw.topic_messages[-1]
+    assert note["topic_id"] == 7 and "Петя" in note["text"]
+
+
+async def test_unban_button_counts_as_false_positive_in_stats(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    await admin.unban_button(chat_id=-100, user_id=555, admin_name="Петя")
+    assert storage.stats(-100, now=1000)["all"]["unbans"] == 1
+
+
+# --- US-006 -----------------------------------------------------------------
+
+
+async def test_setprompt_saves_and_show_returns_it(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    await admin.set_prompt(chat_id=-100, text="в этом чате обменники - спам")
+    assert storage.get_chat(-100).llm_prompt == "в этом чате обменники - спам"
+    await admin.show_prompt(chat_id=-100)
+    assert "обменники" in gw.topic_messages[-1]["text"]
+
+
+async def test_setprompt_empty_shows_usage(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    await admin.set_prompt(chat_id=-100, text="   ")
+    assert storage.get_chat(-100).llm_prompt is None
+    assert "setprompt" in gw.topic_messages[-1]["text"].lower()
+
+
+# --- US-007 -----------------------------------------------------------------
+
+
+async def test_stopwords_add_list_del(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    await admin.stopwords(chat_id=-100, sub="add", phrase="казино")
+    assert storage.list_stopwords(-100) == ["казино"]
+    await admin.stopwords(chat_id=-100, sub="list")
+    assert "казино" in gw.topic_messages[-1]["text"]
+    await admin.stopwords(chat_id=-100, sub="del", phrase="казино")
+    assert storage.list_stopwords(-100) == []
+
+
+async def test_stopwords_add_empty_shows_usage(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    await admin.stopwords(chat_id=-100, sub="add", phrase="")
+    assert storage.list_stopwords(-100) == []
+    assert "использование" in gw.topic_messages[-1]["text"].lower()
+
+
+async def test_stopwords_unknown_sub_shows_usage(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    await admin.stopwords(chat_id=-100, sub="wat")
+    assert "add|del|list" in gw.topic_messages[-1]["text"]
+
+
+# --- US-008 -----------------------------------------------------------------
+
+
+async def test_ban_bans_deletes_message_and_offers_unban(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    await admin.ban(chat_id=-100, user_id=555, admin_name="Петя", message_id=42)
+    assert gw.banned == [(-100, 555)]
+    assert gw.deleted == [(-100, 42)]
+    assert storage.get_or_create_user(-100, 555).status.value == "banned"
+    msg = gw.topic_messages[-1]
+    assert msg["topic_id"] == 7
+    assert msg["buttons"] == [("Разбанить", "unban:-100:555")]
+    assert storage.stats(-100, now=1000)["all"]["bans"] == 1
+
+
+async def test_ban_without_message_id_does_not_delete(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    await admin.ban(chat_id=-100, user_id=555, admin_name="Петя")
+    assert gw.deleted == []
+    assert gw.banned == [(-100, 555)]
+
+
+async def test_ban_failure_reports_no_ban_event(storage):
+    gw = FakeGateway(ban_ok=False)
+    admin = Admin(storage, gw, CFG)
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    await admin.ban(chat_id=-100, user_id=555, admin_name="Петя")
+    assert "не удалось" in gw.topic_messages[-1]["text"].lower()
+    assert storage.stats(-100, now=1000)["all"]["bans"] == 0
+
+
+async def test_spam_bans_author_and_deletes_original(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    await admin.spam(chat_id=-100, user_id=555, admin_name="Петя", message_id=42)
+    assert gw.banned == [(-100, 555)]
+    assert gw.deleted == [(-100, 42)]
+    assert "спам" in gw.topic_messages[-1]["text"].lower()
+
+
+async def test_unban_command_unbans_and_approves(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    storage.ban_user(-100, 555)
+    await admin.unban(chat_id=-100, user_id=555, admin_name="Петя")
+    assert gw.unbanned == [(-100, 555)]
+    assert storage.get_or_create_user(-100, 555).status.value == "approved"
+    assert storage.stats(-100, now=1000)["all"]["unbans"] == 1
+
+
+async def test_unban_failure_keeps_banned_and_reports_error(storage):
+    # B5: неудачный unban (нет прав) не должен рапортоваться успехом.
+    gw = FakeGateway(unban_ok=False)
+    admin = Admin(storage, gw, CFG)
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    storage.ban_user(-100, 555)
+    await admin.unban(chat_id=-100, user_id=555, admin_name="Петя")
+    assert storage.get_or_create_user(-100, 555).status.value == "banned"
+    assert storage.stats(-100, now=1000)["all"]["unbans"] == 0
+    assert "не удалось" in gw.topic_messages[-1]["text"].lower()
+
+
+async def test_unban_button_failure_keeps_banned(storage):
+    # B5: та же честность для инлайн-кнопки «Разбанить».
+    gw = FakeGateway(unban_ok=False)
+    admin = Admin(storage, gw, CFG)
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    storage.ban_user(-100, 555)
+    await admin.unban_button(chat_id=-100, user_id=555, admin_name="Петя")
+    assert storage.get_or_create_user(-100, 555).status.value == "banned"
+    assert "не удалось" in gw.topic_messages[-1]["text"].lower()
+
+
+async def test_approve_without_unban(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    await admin.approve(chat_id=-100, user_id=555)
+    assert gw.unbanned == []
+    assert storage.get_or_create_user(-100, 555).status.value == "approved"
+    assert "одобрен" in gw.topic_messages[-1]["text"].lower()
+
+
+# --- US-009 (кнопки под жалобой, админ-сторона) -----------------------------
+
+
+async def test_report_ban_button_bans_author(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    await admin.report_ban(chat_id=-100, user_id=555, admin_name="Петя")
+    assert gw.banned == [(-100, 555)]
+    assert storage.get_or_create_user(-100, 555).status.value == "banned"
+
+
+async def test_report_ignore_button_just_notes(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    await admin.report_ignore(chat_id=-100, user_id=555, admin_name="Петя")
+    assert gw.banned == []
+    assert "проигнорирована" in gw.topic_messages[-1]["text"].lower()
+
+
+# --- US-010 -----------------------------------------------------------------
+
+
+async def test_stats_reports_all_and_window(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    storage.log_event(-100, 1, kind="check", ts=1000)
+    storage.log_event(-100, 1, kind="ban", layer="cas", ts=1000)
+    storage.log_event(-100, 2, kind="ban", layer="llm", ts=1000)
+    storage.log_event(-100, 2, kind="unban", ts=1000)
+    storage.log_event(-100, 3, kind="watch_detect", layer="llm", ts=1000)
+    await admin.stats(chat_id=-100, now=1000)
+    text = gw.topic_messages[-1]["text"]
+    assert gw.topic_messages[-1]["topic_id"] == 7
+    assert "Чат" in text
+    assert "CAS 1" in text and "LLM 1" in text
+    assert "разбанов 1" in text
+    assert "watch-детектов 1" in text
+
+
+async def test_stats_unknown_chat_noop(storage, gw, admin):
+    await admin.stats(chat_id=-999, now=1000)
+    assert gw.topic_messages == []

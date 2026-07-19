@@ -1,0 +1,33 @@
+[Unit]
+# Спамогон - анти-спам бот (FR-014).
+Description=Spamogon anti-spam Telegram bot
+# Если исходящие идут через локальный прокси-сервис - допишите его в After=.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Непривилегированный пользователь (C-009): бот не должен работать от root.
+# Создать заранее: `useradd --system --home /opt/spamogon --shell /usr/sbin/nologin spamogon`
+# и выдать права на каталог/БД: `chown -R spamogon:spamogon /opt/spamogon`.
+User=spamogon
+Group=spamogon
+# Путь установки на боевом хосте; правится под реальный деплой.
+WorkingDirectory=/opt/spamogon
+# Секреты и параметры (BOT_TOKEN, LLM_TOKEN, HTTPS_PROXY=http://127.0.0.1:7890, ...)
+# - только в этом файле на сервере, вне git (FR-013, NFR-004).
+EnvironmentFile=/opt/spamogon/.env
+ExecStart=/opt/spamogon/.venv/bin/python -m spamogon
+Restart=on-failure
+RestartSec=5
+# Логи в stdout -> journald (FR-014).
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=spamogon
+# Мягкое ужесточение прав процесса.
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

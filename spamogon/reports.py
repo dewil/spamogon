@@ -1,0 +1,173 @@
+"""Построение текстов отчетов и callback_data кнопок (чистые функции).
+
+Тексты - для топика чата (US-004). Callback_data кодирует действие+цель кнопки;
+парсинг/сборка тестируются без aiogram, сами кнопки собираются в handlers.
+"""
+
+from __future__ import annotations
+
+from .models import BanIntent, IncomingMessage
+
+_LAYER_LABEL = {"cas": "CAS", "llm": "LLM"}
+
+# C-003: цитата обрезается, чтобы отчёт с заголовками влезал в лимит sendMessage
+# (4096). Оставляем запас под заголовки/кнопки.
+MAX_QUOTE_LEN = 3000
+
+# C-003: жёсткий предел Telegram на текст sendMessage. Даже после обрезки цитаты
+# заголовки + разметка цитаты («> » на строку) могут перевалить лимит, поэтому
+# итоговый текст отчёта дополнительно клампится по полной длине.
+TELEGRAM_MAX_MESSAGE = 4096
+_CLAMP_MARK = "\n[…отчёт обрезан]"
+
+
+def _clamp(text: str, reserve: int = 0) -> str:
+    """Гарантировать, что итоговый текст влезает в лимит Telegram (C-003).
+
+    reserve - длина хвоста (напр. media-суффикс C-007), который будет дописан
+    ПОСЛЕ обрезки; учитываем его в лимите, иначе text + суффикс перевалит 4096
+    и Telegram отвергнет sendMessage (C-003×C-007).
+    """
+    limit = TELEGRAM_MAX_MESSAGE - reserve
+    if len(text) <= limit:
+        return text
+    keep = max(0, limit - len(_CLAMP_MARK))
+    return text[:keep] + _CLAMP_MARK
+
+
+def _identity(msg: IncomingMessage) -> str:
+    if msg.author_username:
+        return f"{msg.author_name} (@{msg.author_username}, id={msg.user_id})"
+    return f"{msg.author_name} (id={msg.user_id})"
+
+
+def _quote(text: str) -> str:
+    body = text.strip() or "<без текста>"
+    if len(body) > MAX_QUOTE_LEN:
+        body = body[:MAX_QUOTE_LEN] + " […обрезано]"
+    return "\n".join("> " + line for line in body.splitlines())
+
+
+def ban_report(msg: IncomingMessage, layer: str, reason: str, watch: bool) -> str:
+    label = _LAYER_LABEL.get(layer, layer.upper())
+    head = "👀 Обнаружен спам" if watch else "🚫 Бан"
+    lines = [
+        f"{head} [{label}]",
+        f"Пользователь: {_identity(msg)}",
+        f"Причина: {reason}",
+        "Сообщение:",
+        _quote(msg.text),
+    ]
+    if watch:
+        lines.append("watch: действий не было")
+    return _clamp("\n".join(lines))
+
+
+def reconcile_ban_report(intent: BanIntent) -> str:
+    """Отчёт о добитом после рестарта бане (B-006b): с кнопкой разбана в handlers.
+
+    Полного сообщения-нарушителя после рестарта нет (в намерении хранятся только
+    слой/причина), поэтому отчёт компактный, но полноценный - с той же кнопкой
+    разбана, что и обычный путь бана.
+    """
+    layer = intent.layer or ""
+    label = _LAYER_LABEL.get(layer, layer.upper() if layer else "-")
+    lines = [
+        "🚫 Бан завершён после рестарта",
+        f"Пользователь: id={intent.user_id}",
+        f"Причина: {intent.reason or '-'} [{label}]",
+    ]
+    return _clamp("\n".join(lines))
+
+
+def report_forward(
+    msg: IncomingMessage, reporter_name: str, *, approved: bool = False, suffix: str = ""
+) -> str:
+    """Текст жалобы /report в топик (US-009).
+
+    PROD-1: при жалобе на approved-пользователя заголовок помечает это явно -
+    жалоба не теряется, но админ видит, что цель ранее была одобрена.
+
+    suffix - хвост (C-007: пометка о недостающем медиа-доказательстве), который
+    дописывается ПОСЛЕ обрезки, но учитывается в лимите: обрезаем тело с запасом
+    под суффикс, чтобы итог с суффиксом влезал в 4096 (C-003×C-007) и жалоба с
+    кнопками не терялась.
+    """
+    head = (
+        f"⚠️ Жалоба на approved-пользователя (от {reporter_name})"
+        if approved
+        else f"⚠️ Жалоба от {reporter_name}"
+    )
+    body = _clamp(
+        "\n".join(
+            [
+                head,
+                f"На пользователя: {_identity(msg)}",
+                "Сообщение:",
+                _quote(msg.text),
+            ]
+        ),
+        reserve=len(suffix),
+    )
+    return body + suffix
+
+
+def veteran_alert(msg: IncomingMessage, phrase: str) -> str:
+    """Алерт hard-фильтра на approved-пользователя (этап-2, фича 1).
+
+    Не действие, а сигнал админу: старожил написал сообщение с hard-фразой.
+    Кнопки бан/игнор собираются в pipeline (rban/rign, как у /report).
+    """
+    lines = [
+        "⚠️ Hard-фильтр: подозрительное сообщение от approved-пользователя",
+        f"Пользователь: {_identity(msg)}",
+        f"Сработало: «{phrase}»",
+        "Сообщение:",
+        _quote(msg.text),
+    ]
+    return _clamp("\n".join(lines))
+
+
+def unban_note(admin_name: str) -> str:
+    return f"✅ Разбанил: {admin_name}"
+
+
+# --- callback_data ---------------------------------------------------------
+
+
+def unban_cb(chat_id: int, user_id: int) -> str:
+    return f"unban:{chat_id}:{user_id}"
+
+
+def report_ban_cb(chat_id: int, user_id: int) -> str:
+    return f"rban:{chat_id}:{user_id}"
+
+
+def report_ignore_cb(chat_id: int, user_id: int) -> str:
+    return f"rign:{chat_id}:{user_id}"
+
+
+def veteran_ban_cb(chat_id: int, user_id: int, message_id: int) -> str:
+    """Кнопка «Забанить» hard-алерта: несёт message_id, чтобы бан УДАЛИЛ и само
+    рекламное сообщение (codex-находка: rban банил, но реклама оставалась в чате).
+    """
+    return f"hban:{chat_id}:{user_id}:{message_id}"
+
+
+_KNOWN = {"unban", "rban", "rign"}
+
+
+def parse_cb(data: str) -> tuple | None:
+    parts = data.split(":")
+    # hban - единственный 4-частный: (action, chat_id, user_id, message_id).
+    if parts[0] == "hban" and len(parts) == 4:
+        try:
+            return "hban", int(parts[1]), int(parts[2]), int(parts[3])
+        except ValueError:
+            return None
+    if len(parts) != 3 or parts[0] not in _KNOWN:
+        return None
+    try:
+        return parts[0], int(parts[1]), int(parts[2])
+    except ValueError:
+        return None

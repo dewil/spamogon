@@ -1,0 +1,27 @@
+[project]
+name = "spamogon"
+version = "0.1.0"
+description = "Анти-спам Telegram-бот для нескольких чатов одного владельца"
+requires-python = ">=3.10"
+dependencies = [
+    "aiogram>=3,<4",
+    "aiohttp-socks",
+    "httpx",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "pytest-asyncio",
+]
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["spamogon*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]

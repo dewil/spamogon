@@ -1,0 +1,112 @@
+"""Точка входа: сборка зависимостей и запуск long-polling (FR-014).
+
+Все секреты - из окружения (config). Исходящие (Telegram, CAS, LLM) идут через
+HTTPS_PROXY, если задан. Состояние - в SQLite,
+рестарт не теряет данные (NFR-003).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+
+import httpx
+from aiogram import Bot
+from aiogram.client.session.aiohttp import AiohttpSession
+
+from .admin import Admin
+from .config import Config, ConfigError, load_config
+from .detection import cas, llm
+from .detection.llm import LlmVerdict
+from .handlers.bot import build_dispatcher
+from .handlers.telegram_gateway import AiogramGateway
+from .models import Signals
+from .participant import ReportHandler
+from .pipeline import Pipeline
+from .storage import Storage
+
+log = logging.getLogger("spamogon")
+
+
+def _make_bot(config: Config) -> Bot:
+    session = AiohttpSession(proxy=config.https_proxy) if config.https_proxy else None
+    return Bot(token=config.bot_token, session=session)
+
+
+def _make_cas_check(client: httpx.AsyncClient):
+    async def cas_check(user_id: int) -> bool:
+        return await cas.cas_check(user_id, client)
+
+    return cas_check
+
+
+def _make_llm_classify(client: httpx.AsyncClient, config: Config):
+    async def llm_classify(text: str, signals: Signals, system_prompt: str) -> LlmVerdict | None:
+        return await llm.classify(
+            text,
+            signals,
+            system_prompt,
+            client=client,
+            model=config.llm_model,
+            token=config.llm_token,
+            base_url=config.llm_base_url,
+        )
+
+    return llm_classify
+
+
+async def _run(config: Config) -> None:
+    storage = Storage.connect(config.db_path)
+    bot = _make_bot(config)
+    gateway = AiogramGateway(bot, config.admin_chat_id)
+
+    async with httpx.AsyncClient(proxy=config.https_proxy, timeout=30.0) as http:
+        pipeline = Pipeline(
+            storage=storage,
+            gateway=gateway,
+            config=config,
+            cas_check=_make_cas_check(http),
+            llm_classify=_make_llm_classify(http, config),
+        )
+        admin = Admin(storage, gateway, config)
+        reporter = ReportHandler(storage=storage, gateway=gateway)
+        dp = build_dispatcher(
+            bot=bot,
+            storage=storage,
+            gateway=gateway,
+            config=config,
+            pipeline=pipeline,
+            admin=admin,
+            reporter=reporter,
+        )
+        # B-006: добить незавершённые баны, если прошлый процесс упал в середине.
+        await pipeline.reconcile_pending_bans()
+        # B-004+B-006b: периодический runtime-reconcile рядом с long-polling -
+        # добивает баны, зависшие уже во время работы (flood/краш), без рестарта.
+        reconcile_task = asyncio.create_task(pipeline.run_periodic_reconcile())
+        log.info("Спамогон запущен, long-polling начат")
+        try:
+            await dp.start_polling(bot)
+        finally:
+            reconcile_task.cancel()
+            try:
+                await reconcile_task
+            except asyncio.CancelledError:
+                pass
+            await bot.session.close()
+            storage.close()
+
+
+def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
+    try:
+        config = load_config()
+    except ConfigError as e:
+        raise SystemExit(f"Ошибка конфигурации: {e}")
+    asyncio.run(_run(config))
+
+
+if __name__ == "__main__":
+    main()

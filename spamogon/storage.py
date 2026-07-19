@@ -1,0 +1,381 @@
+"""Хранилище состояния: SQLite + WAL, один файл (FR-012).
+
+Слой доступа к данным; вся бизнес-логика читает/пишет через него, а не через
+голый SQL. Синхронный (sqlite3) - обращения локальны и быстры.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import time
+
+from .models import BanIntent, Chat, User, UserStatus
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS chats (
+    chat_id    INTEGER PRIMARY KEY,
+    topic_id   INTEGER NOT NULL,
+    title      TEXT NOT NULL,
+    watch      INTEGER NOT NULL DEFAULT 0,
+    llm_prompt TEXT
+);
+CREATE TABLE IF NOT EXISTS users (
+    chat_id   INTEGER NOT NULL,
+    user_id   INTEGER NOT NULL,
+    status    TEXT NOT NULL DEFAULT 'newcomer',
+    msg_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (chat_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS stopwords (
+    chat_id INTEGER NOT NULL,
+    phrase  TEXT NOT NULL,
+    PRIMARY KEY (chat_id, phrase)
+);
+CREATE TABLE IF NOT EXISTS pending_chats (
+    chat_id INTEGER PRIMARY KEY,
+    title   TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ban_intents (
+    chat_id    INTEGER NOT NULL,
+    user_id    INTEGER NOT NULL,
+    layer      TEXT,
+    reason     TEXT NOT NULL DEFAULT '',
+    message_id INTEGER NOT NULL DEFAULT 0,
+    ts         REAL NOT NULL,
+    PRIMARY KEY (chat_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS events (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    user_id INTEGER,
+    kind    TEXT NOT NULL,
+    layer   TEXT,
+    ts      REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_chat_ts ON events (chat_id, ts);
+"""
+
+
+class Storage:
+    def __init__(self, conn: sqlite3.Connection):
+        self._conn = conn
+
+    @classmethod
+    def connect(cls, path: str) -> "Storage":
+        conn = sqlite3.connect(path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.executescript(SCHEMA)
+        conn.commit()
+        return cls(conn)
+
+    def close(self) -> None:
+        self._conn.close()
+
+    # --- chats -------------------------------------------------------------
+
+    def add_chat(
+        self, chat_id: int, topic_id: int, title: str, *, watch_default: bool = False
+    ) -> None:
+        # watch для нового чата берётся из watch_default; при повторном добавлении
+        # COALESCE сохраняет уже выставленный оператором режим, а не сбрасывает его.
+        self._conn.execute(
+            "INSERT OR REPLACE INTO chats (chat_id, topic_id, title, watch, llm_prompt) "
+            "VALUES (?, ?, ?, "
+            "COALESCE((SELECT watch FROM chats WHERE chat_id=?), ?), "
+            "(SELECT llm_prompt FROM chats WHERE chat_id=?))",
+            (chat_id, topic_id, title, chat_id, 1 if watch_default else 0, chat_id),
+        )
+        self._conn.commit()
+
+    def get_chat(self, chat_id: int) -> Chat | None:
+        row = self._conn.execute(
+            "SELECT * FROM chats WHERE chat_id=?", (chat_id,)
+        ).fetchone()
+        return _chat(row)
+
+    def get_chat_by_topic(self, topic_id: int) -> Chat | None:
+        row = self._conn.execute(
+            "SELECT * FROM chats WHERE topic_id=?", (topic_id,)
+        ).fetchone()
+        return _chat(row)
+
+    def list_chats(self) -> list[Chat]:
+        rows = self._conn.execute("SELECT * FROM chats ORDER BY chat_id").fetchall()
+        return [_chat(r) for r in rows]
+
+    def delete_chat(self, chat_id: int) -> None:
+        self._conn.execute("DELETE FROM chats WHERE chat_id=?", (chat_id,))
+        self._conn.commit()
+
+    def set_watch(self, chat_id: int, on: bool) -> None:
+        self._conn.execute(
+            "UPDATE chats SET watch=? WHERE chat_id=?", (1 if on else 0, chat_id)
+        )
+        self._conn.commit()
+
+    def set_prompt(self, chat_id: int, text: str) -> None:
+        self._conn.execute(
+            "UPDATE chats SET llm_prompt=? WHERE chat_id=?", (text, chat_id)
+        )
+        self._conn.commit()
+
+    # --- pending chats (бот добавлен в чат, но не привязан /addchat) --------
+
+    def add_pending_chat(self, chat_id: int, title: str) -> None:
+        """Запомнить чат, куда бота добавили, до вызова /addchat (US-001)."""
+        self._conn.execute(
+            "INSERT OR REPLACE INTO pending_chats (chat_id, title) VALUES (?, ?)",
+            (chat_id, title),
+        )
+        self._conn.commit()
+
+    def list_pending_chats(self) -> list[tuple[int, str]]:
+        rows = self._conn.execute(
+            "SELECT chat_id, title FROM pending_chats ORDER BY chat_id"
+        ).fetchall()
+        return [(r["chat_id"], r["title"]) for r in rows]
+
+    def remove_pending_chat(self, chat_id: int) -> None:
+        self._conn.execute("DELETE FROM pending_chats WHERE chat_id=?", (chat_id,))
+        self._conn.commit()
+
+    def claim_pending_chat(self, chat_id: int) -> bool:
+        """Атомарно забрать pending-чат: True - забрал именно этот вызов.
+
+        Используется, чтобы два конкурентных /addchat не создали два топика
+        (C-004): создаёт топик только тот вызов, кому DELETE удалил строку.
+        """
+        cur = self._conn.execute("DELETE FROM pending_chats WHERE chat_id=?", (chat_id,))
+        self._conn.commit()
+        return cur.rowcount == 1
+
+    # --- users -------------------------------------------------------------
+
+    def get_or_create_user(self, chat_id: int, user_id: int) -> User:
+        row = self._conn.execute(
+            "SELECT * FROM users WHERE chat_id=? AND user_id=?", (chat_id, user_id)
+        ).fetchone()
+        if row is None:
+            self._conn.execute(
+                "INSERT INTO users (chat_id, user_id) VALUES (?, ?)", (chat_id, user_id)
+            )
+            self._conn.commit()
+            return User(chat_id, user_id, UserStatus.NEWCOMER, 0)
+        return _user(row)
+
+    def count_clean_message(self, chat_id: int, user_id: int, threshold: int) -> tuple[int, bool]:
+        """Учесть чистое сообщение новичка. Возвращает (новый счетчик, approved?).
+
+        После threshold-го чистого сообщения пользователь авто-approve (FR-003).
+        """
+        self.get_or_create_user(chat_id, user_id)  # гарантируем строку
+        # Атомарно: инкремент счетчика и промоушен newcomer->approved одним
+        # UPDATE. banned/approved НИКОГДА не понижается (B-001): CASE трогает
+        # статус только для newcomer, достигшего порога. Иначе поздняя ham-ветка
+        # затирала бы BANNED, выставленный конкурентной spam-веткой.
+        self._conn.execute(
+            "UPDATE users SET msg_count = msg_count + 1, "
+            "status = CASE WHEN status='newcomer' AND msg_count + 1 >= ? "
+            "THEN 'approved' ELSE status END "
+            "WHERE chat_id=? AND user_id=?",
+            (threshold, chat_id, user_id),
+        )
+        self._conn.commit()
+        row = self._conn.execute(
+            "SELECT msg_count, status FROM users WHERE chat_id=? AND user_id=?",
+            (chat_id, user_id),
+        ).fetchone()
+        return row["msg_count"], row["status"] == UserStatus.APPROVED.value
+
+    def _set_status(self, chat_id: int, user_id: int, status: UserStatus) -> None:
+        self.get_or_create_user(chat_id, user_id)
+        self._conn.execute(
+            "UPDATE users SET status=? WHERE chat_id=? AND user_id=?",
+            (status.value, chat_id, user_id),
+        )
+        self._conn.commit()
+
+    def approve_user(self, chat_id: int, user_id: int) -> None:
+        self._set_status(chat_id, user_id, UserStatus.APPROVED)
+
+    def ban_user(self, chat_id: int, user_id: int) -> None:
+        self._set_status(chat_id, user_id, UserStatus.BANNED)
+
+    def mark_banned(self, chat_id: int, user_id: int) -> bool:
+        """Условно выставить BANNED: только если статус ещё не approved (B-002).
+
+        Возвращает True, если запись прошла. Если админ approve-нул пользователя
+        во время сетевого enforcement (delete/ban ушли в await), approved НЕ
+        затирается - уважаем более позднее решение админа, а не старую ban-ветку.
+        """
+        self.get_or_create_user(chat_id, user_id)
+        cur = self._conn.execute(
+            "UPDATE users SET status=? WHERE chat_id=? AND user_id=? AND status!=?",
+            (UserStatus.BANNED.value, chat_id, user_id, UserStatus.APPROVED.value),
+        )
+        self._conn.commit()
+        return cur.rowcount == 1
+
+    # --- durable ban intents (B-006) --------------------------------------
+
+    def claim_ban_intent(
+        self, chat_id: int, user_id: int, layer: str | None, reason: str, message_id: int,
+        ts: float | None = None,
+    ) -> bool:
+        """Атомарно застолбить намерение забанить ДО обращения к Telegram.
+
+        Возвращает True, если намерение застолбил именно этот вызов. Служит
+        одновременно durable-намерением (B-006, переживает рестарт) и атомарным
+        замком идемпотентности (B-003): при конкурентных spam-апдейтах одного
+        новичка INSERT проходит лишь у одной корутины, остальные получают False
+        и не банят повторно - даже когда Telegram-вызов между перечиткой статуса
+        и записью BANNED уходит в сеть и уступает управление.
+        """
+        if ts is None:
+            ts = time.time()
+        cur = self._conn.execute(
+            "INSERT OR IGNORE INTO ban_intents "
+            "(chat_id, user_id, layer, reason, message_id, ts) VALUES (?, ?, ?, ?, ?, ?)",
+            (chat_id, user_id, layer, reason, message_id, ts),
+        )
+        self._conn.commit()
+        return cur.rowcount == 1
+
+    def record_ban_intent(
+        self, chat_id: int, user_id: int, layer: str | None, reason: str, message_id: int,
+        ts: float | None = None,
+    ) -> None:
+        """Безусловно записать намерение (для тестов/восстановления сценариев)."""
+        if ts is None:
+            ts = time.time()
+        self._conn.execute(
+            "INSERT OR REPLACE INTO ban_intents "
+            "(chat_id, user_id, layer, reason, message_id, ts) VALUES (?, ?, ?, ?, ?, ?)",
+            (chat_id, user_id, layer, reason, message_id, ts),
+        )
+        self._conn.commit()
+
+    def clear_ban_intent(self, chat_id: int, user_id: int) -> None:
+        self._conn.execute(
+            "DELETE FROM ban_intents WHERE chat_id=? AND user_id=?", (chat_id, user_id)
+        )
+        self._conn.commit()
+
+    def list_ban_intents(self) -> list[BanIntent]:
+        rows = self._conn.execute(
+            "SELECT chat_id, user_id, layer, reason, message_id FROM ban_intents ORDER BY ts"
+        ).fetchall()
+        return [
+            BanIntent(
+                chat_id=r["chat_id"],
+                user_id=r["user_id"],
+                layer=r["layer"],
+                reason=r["reason"],
+                message_id=r["message_id"],
+            )
+            for r in rows
+        ]
+
+    # --- stopwords ---------------------------------------------------------
+
+    def add_stopword(self, chat_id: int, phrase: str) -> None:
+        self._conn.execute(
+            "INSERT OR IGNORE INTO stopwords (chat_id, phrase) VALUES (?, ?)",
+            (chat_id, phrase),
+        )
+        self._conn.commit()
+
+    def del_stopword(self, chat_id: int, phrase: str) -> None:
+        self._conn.execute(
+            "DELETE FROM stopwords WHERE chat_id=? AND phrase=?", (chat_id, phrase)
+        )
+        self._conn.commit()
+
+    def list_stopwords(self, chat_id: int) -> list[str]:
+        rows = self._conn.execute(
+            "SELECT phrase FROM stopwords WHERE chat_id=? ORDER BY rowid", (chat_id,)
+        ).fetchall()
+        return [r["phrase"] for r in rows]
+
+    # --- events / stats ----------------------------------------------------
+
+    def log_event(
+        self,
+        chat_id: int,
+        user_id: int | None,
+        kind: str,
+        layer: str | None = None,
+        ts: float | None = None,
+    ) -> None:
+        if ts is None:
+            ts = time.time()
+        self._conn.execute(
+            "INSERT INTO events (chat_id, user_id, kind, layer, ts) VALUES (?, ?, ?, ?, ?)",
+            (chat_id, user_id, kind, layer, ts),
+        )
+        self._conn.commit()
+
+    def _stats_since(self, chat_id: int, since: float) -> dict:
+        rows = self._conn.execute(
+            "SELECT kind, layer, COUNT(*) AS n FROM events "
+            "WHERE chat_id=? AND ts>=? GROUP BY kind, layer",
+            (chat_id, since),
+        ).fetchall()
+        agg = {
+            "checked": 0,
+            "bans": 0,
+            "bans_cas": 0,
+            "bans_llm": 0,
+            "unbans": 0,
+            "watch_detects": 0,
+            "hard_alerts": 0,
+        }
+        for r in rows:
+            kind, layer, n = r["kind"], r["layer"], r["n"]
+            if kind == "check":
+                agg["checked"] += n
+            elif kind == "ban":
+                agg["bans"] += n
+                if layer == "cas":
+                    agg["bans_cas"] += n
+                elif layer == "llm":
+                    agg["bans_llm"] += n
+            elif kind == "unban":
+                agg["unbans"] += n
+            elif kind == "watch_detect":
+                agg["watch_detects"] += n
+            elif kind == "hard_alert":
+                agg["hard_alerts"] += n
+        return agg
+
+    def stats(self, chat_id: int, now: float | None = None, window_days: int = 7) -> dict:
+        if now is None:
+            now = time.time()
+        since = now - window_days * 24 * 3600
+        return {
+            "all": self._stats_since(chat_id, 0),
+            "window": self._stats_since(chat_id, since),
+        }
+
+
+def _chat(row: sqlite3.Row | None) -> Chat | None:
+    if row is None:
+        return None
+    return Chat(
+        chat_id=row["chat_id"],
+        topic_id=row["topic_id"],
+        title=row["title"],
+        watch=bool(row["watch"]),
+        llm_prompt=row["llm_prompt"],
+    )
+
+
+def _user(row: sqlite3.Row) -> User:
+    return User(
+        chat_id=row["chat_id"],
+        user_id=row["user_id"],
+        status=UserStatus(row["status"]),
+        msg_count=row["msg_count"],
+    )

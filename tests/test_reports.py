@@ -1,0 +1,96 @@
+from spamogon import reports
+from spamogon.models import IncomingMessage
+
+
+def m(**kw):
+    base = dict(chat_id=-100, user_id=555, author_name="Вася", author_username="vasya", text="купи казино")
+    base.update(kw)
+    return IncomingMessage(**base)
+
+
+def test_ban_report_has_identity_layer_reason_and_quote():
+    text = reports.ban_report(m(), layer="llm", reason="реклама казино", watch=False)
+    assert "Вася" in text
+    assert "@vasya" in text
+    assert "555" in text
+    assert "LLM" in text
+    assert "реклама казино" in text
+    assert "купи казино" in text  # цитата сообщения
+
+
+def test_ban_report_cas_layer_label():
+    text = reports.ban_report(m(), layer="cas", reason="в базе CAS", watch=False)
+    assert "CAS" in text
+
+
+def test_watch_report_marked_no_action():
+    text = reports.ban_report(m(), layer="llm", reason="x", watch=True)
+    assert "watch" in text.lower()
+    assert "действий не было" in text
+
+
+def test_ban_report_fits_telegram_limit_for_long_text():
+    # C3: очень длинный текст сообщения не должен раздувать отчёт за лимит
+    # sendMessage (4096) - цитата обрезается, добавляется маркер.
+    text = reports.ban_report(m(text="спам " * 3000), layer="llm", reason="x", watch=False)
+    assert len(text) <= 4096
+    assert "…" in text or "обрезано" in text.lower()
+
+
+def test_report_forward_fits_limit_for_long_text():
+    text = reports.report_forward(m(text="a" * 9000), reporter_name="Аноним")
+    assert len(text) <= 4096
+
+
+def test_ban_report_fits_limit_for_many_line_text():
+    # C3: обрезка цитаты по длине тела не спасает, если строк много - разметка
+    # цитаты добавляет «> » на КАЖДУЮ строку. Итоговый текст всё равно должен
+    # влезть в 4096 (полная длина, а не только тело цитаты).
+    many_lines = "\n".join("x" for _ in range(4000))
+    text = reports.ban_report(m(text=many_lines), layer="llm", reason="x", watch=False)
+    assert len(text) <= 4096
+
+
+def test_reconcile_report_fits_limit_and_has_reason():
+    from spamogon.models import BanIntent
+
+    intent = BanIntent(chat_id=-100, user_id=555, layer="llm", reason="к" * 9000, message_id=9)
+    text = reports.reconcile_ban_report(intent)
+    assert len(text) <= 4096
+    assert "555" in text
+
+
+def test_report_without_username_uses_id_only():
+    text = reports.ban_report(m(author_username=None), layer="llm", reason="x", watch=False)
+    assert "@" not in text
+    assert "555" in text
+
+
+def test_unban_callback_roundtrip():
+    data = reports.unban_cb(-100, 555)
+    assert reports.parse_cb(data) == ("unban", -100, 555)
+
+
+def test_report_ban_ignore_callbacks_roundtrip():
+    assert reports.parse_cb(reports.report_ban_cb(-100, 555)) == ("rban", -100, 555)
+    assert reports.parse_cb(reports.report_ignore_cb(-100, 555)) == ("rign", -100, 555)
+
+
+def test_parse_cb_rejects_foreign_data():
+    assert reports.parse_cb("something:else") is None
+
+
+def test_unban_note_mentions_admin():
+    note = reports.unban_note("Петя")
+    assert "Петя" in note
+    assert "азбан" in note  # "Разбанил"/"разбан"
+
+
+def test_veteran_ban_cb_roundtrip():
+    data = reports.veteran_ban_cb(-100, 555, 9)
+    assert reports.parse_cb(data) == ("hban", -100, 555, 9)
+
+
+def test_parse_cb_rejects_malformed_hban():
+    assert reports.parse_cb("hban:-100:555") is None  # без message_id
+    assert reports.parse_cb("hban:a:b:c") is None

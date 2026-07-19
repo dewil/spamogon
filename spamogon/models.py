@@ -1,0 +1,75 @@
+"""Доменные модели: значения, которыми оперирует бизнес-логика.
+
+Никаких зависимостей от aiogram/сети - чтобы детекция и команды тестировались
+изолированно (см. CLAUDE.md: бизнес-логика отделена от хендлеров).
+"""
+
+from __future__ import annotations
+
+import enum
+from dataclasses import dataclass, field
+
+
+class UserStatus(str, enum.Enum):
+    NEWCOMER = "newcomer"
+    APPROVED = "approved"
+    BANNED = "banned"
+
+
+@dataclass(frozen=True)
+class Chat:
+    chat_id: int
+    topic_id: int
+    title: str
+    watch: bool = False
+    llm_prompt: str | None = None
+
+
+@dataclass(frozen=True)
+class User:
+    chat_id: int
+    user_id: int
+    status: UserStatus
+    msg_count: int
+
+
+@dataclass(frozen=True)
+class IncomingMessage:
+    """Нормализованное сообщение - вход детекции, независимый от aiogram."""
+
+    chat_id: int
+    user_id: int
+    message_id: int = 0
+    text: str = ""
+    has_media: bool = False
+    is_forward_from_channel: bool = False
+    is_service: bool = False
+    author_name: str = ""
+    author_username: str | None = None
+
+
+@dataclass(frozen=True)
+class BanIntent:
+    """Durable-намерение забанить (B-006): пишется в БД до Telegram-бана.
+
+    Если процесс упадёт между Telegram-баном и финализацией статуса в БД,
+    намерение переживает рестарт и добивается reconcile-проходом.
+    """
+
+    chat_id: int
+    user_id: int
+    layer: str | None
+    reason: str
+    message_id: int
+
+
+@dataclass(frozen=True)
+class Signals:
+    """Сигналы дешевых фильтров (п.4 лесенки) - вход для LLM, не вердикт."""
+
+    stopword_hits: list[str] = field(default_factory=list)
+    num_links: int = 0
+    num_mentions: int = 0
+    num_emoji: int = 0
+    media_only: bool = False
+    forwarded_from_channel: bool = False

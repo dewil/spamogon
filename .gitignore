@@ -1,0 +1,9 @@
+.env
+*.db
+__pycache__/
+.venv/
+
+# build artifacts
+*.egg-info/
+# рабочие заметки/аудиты - только локально
+docs/dev/
