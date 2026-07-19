@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup
 
 from .. import reports
 from ..gateway import BanOutcome
@@ -89,6 +89,40 @@ class AiogramGateway:
     async def unban_member(self, chat_id: int, user_id: int) -> bool:
         return await self._do(
             lambda: self._bot.unban_chat_member(chat_id, user_id, only_if_banned=True)
+        )
+
+    async def mute_member(self, chat_id: int, user_id: int) -> bool:
+        # Бессрочный мут: restrictChatMember без until_date и со снятыми правами.
+        return await self._do(
+            lambda: self._bot.restrict_chat_member(
+                chat_id, user_id, permissions=ChatPermissions(can_send_messages=False)
+            )
+        )
+
+    async def unmute_member(self, chat_id: int, user_id: int) -> bool:
+        # Снятие мута: restrictChatMember с выданными правами. Явно перечисляем
+        # основные права (Bot API трактует незаданные поля как False).
+        return await self._do(
+            lambda: self._bot.restrict_chat_member(
+                chat_id,
+                user_id,
+                permissions=ChatPermissions(
+                    can_send_messages=True,
+                    can_send_audios=True,
+                    can_send_documents=True,
+                    can_send_photos=True,
+                    can_send_videos=True,
+                    can_send_video_notes=True,
+                    can_send_voice_notes=True,
+                    can_send_polls=True,
+                    can_send_other_messages=True,
+                    can_add_web_page_previews=True,
+                    can_invite_users=True,
+                    can_change_info=True,
+                    can_pin_messages=True,
+                    can_manage_topics=True,
+                ),
+            )
         )
 
     async def send_report(

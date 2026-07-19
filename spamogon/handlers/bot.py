@@ -228,13 +228,20 @@ def _register_callbacks(dp: Dispatcher, admin: Admin) -> None:
             await cb.answer()
             return
         who = cb.from_user.full_name
-        if parsed[0] == "hban":
-            # hard-алерт: бан + удаление рекламного сообщения (message_id в cb).
+        if parsed[0] in ("hban", "hmut"):
+            # hard-алерт: бан или мут + удаление рекламного сообщения (message_id в cb).
             _, h_chat_id, h_user_id, h_message_id = parsed
-            await admin.report_ban(h_chat_id, h_user_id, who, message_id=h_message_id)
+            if parsed[0] == "hban":
+                await admin.report_ban(h_chat_id, h_user_id, who, message_id=h_message_id)
+            else:
+                await admin.mute_from_alert(h_chat_id, h_user_id, who, message_id=h_message_id)
             await cb.answer("Готово")
             return
         action, chat_id, user_id = parsed
+        if action == "unmute":
+            await admin.unmute_button(chat_id, user_id, who)
+            await cb.answer("Готово")
+            return
         if action == "unban":
             await admin.unban_button(chat_id, user_id, who)
         elif action == "rban":
@@ -385,6 +392,17 @@ def _register_admin(router: Router, storage: Storage, admin: Admin, gateway, con
         if hint:
             await gateway.send_topic_message(chat.topic_id, hint)
         await admin.spam(chat.chat_id, target, message.from_user.full_name, message_id=source_mid)
+
+    @router.message(Command("unmute"))
+    async def cmd_unmute(message: Message, command: CommandObject):
+        chat = chat_for_topic(message)
+        if chat is None:
+            return
+        target = _resolve_target(message, command)
+        if target is None:
+            await gateway.send_topic_message(chat.topic_id, "Использование: /unmute <user_id>")
+            return
+        await admin.unmute(chat.chat_id, target, message.from_user.full_name)
 
     @router.message(Command("unban"))
     async def cmd_unban(message: Message, command: CommandObject):

@@ -94,3 +94,12 @@ def test_veteran_ban_cb_roundtrip():
 def test_parse_cb_rejects_malformed_hban():
     assert reports.parse_cb("hban:-100:555") is None  # без message_id
     assert reports.parse_cb("hban:a:b:c") is None
+
+
+def test_mute_cb_roundtrip():
+    data = reports.veteran_mute_cb(-100, 555, 9)
+    assert reports.parse_cb(data) == ("hmut", -100, 555, 9)
+
+
+def test_unmute_cb_roundtrip():
+    assert reports.parse_cb(reports.unmute_cb(-100, 555)) == ("unmute", -100, 555)

@@ -33,6 +33,14 @@ class TelegramGateway(Protocol):
 
     async def unban_member(self, chat_id: int, user_id: int) -> bool: ...
 
+    async def mute_member(self, chat_id: int, user_id: int) -> bool:
+        """Замутить (restrictChatMember без прав) бессрочно; True при успехе."""
+        ...
+
+    async def unmute_member(self, chat_id: int, user_id: int) -> bool:
+        """Снять мут (вернуть права по умолчанию); True при успехе."""
+        ...
+
     async def send_report(
         self, topic_id: int, text: str, unban_target: tuple[int, int] | None = None
     ) -> None: ...

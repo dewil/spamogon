@@ -344,3 +344,104 @@ async def test_stats_reports_all_and_window(storage, gw, admin):
 async def test_stats_unknown_chat_noop(storage, gw, admin):
     await admin.stats(chat_id=-999, now=1000)
     assert gw.topic_messages == []
+
+
+async def test_mute_from_alert_deletes_mutes_and_offers_unmute(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    storage.get_or_create_user(-100, 555)
+    storage.approve_user(-100, 555)
+    await admin.mute_from_alert(-100, 555, "Админ", message_id=9)
+    assert gw.deleted == [(-100, 9)]
+    assert gw.muted == [(-100, 555)]
+    assert gw.banned == []  # мут - не бан
+    note = gw.topic_messages[-1]
+    assert "замутил" in note["text"].lower()
+    assert note["buttons"] == [("Размутить", "unmute:-100:555")]
+    # статус НЕ banned - старожил остается approved
+    from spamogon.models import UserStatus
+    assert storage.get_or_create_user(-100, 555).status == UserStatus.APPROVED
+
+
+async def test_mute_from_alert_failure_reports_honestly(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    gw.mute_ok = False
+    await admin.mute_from_alert(-100, 555, "Админ", message_id=9)
+    assert "не удалось" in gw.topic_messages[-1]["text"].lower()
+    assert gw.topic_messages[-1]["buttons"] is None
+
+
+async def test_unmute_button(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    storage.get_or_create_user(-100, 555)
+    storage.set_muted(-100, 555, True)
+    await admin.unmute_button(-100, 555, "Админ")
+    assert gw.unmuted == [(-100, 555)]
+    assert storage.is_muted(-100, 555) is False
+    assert "размутил" in gw.topic_messages[-1]["text"].lower()
+
+
+async def test_unmute_refuses_banned_user(storage, gw, admin):
+    # HIGH (codex): restrictChatMember перезаписывает banned-rights - stale-кнопка
+    # "Размутить" сняла бы более поздний бан при BANNED в БД. Отказываем честно.
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    storage.ban_user(-100, 555)
+    await admin.unmute_button(-100, 555, "Админ")
+    assert gw.unmuted == []
+    assert "забанен" in gw.topic_messages[-1]["text"].lower()
+
+
+async def test_mute_refuses_banned_user(storage, gw, admin):
+    # Та же дыра в обратную сторону: mute (restrict) на забаненного снял бы бан.
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    storage.ban_user(-100, 555)
+    await admin.mute_from_alert(-100, 555, "Админ", message_id=9)
+    assert gw.muted == [] and gw.deleted == []
+    assert "забанен" in gw.topic_messages[-1]["text"].lower()
+
+
+async def test_double_mute_is_noop(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    storage.get_or_create_user(-100, 555)
+    await admin.mute_from_alert(-100, 555, "Один", message_id=9)
+    await admin.mute_from_alert(-100, 555, "Другой", message_id=9)
+    assert gw.muted == [(-100, 555)]  # второй клик не мутит повторно
+    assert "уже" in gw.topic_messages[-1]["text"].lower()
+    assert storage.stats(-100, now=1000)["all"]["mutes"] == 1
+
+
+async def test_mute_note_honest_when_delete_fails(storage, gw, admin):
+    # medium (codex): нотис врал "сообщение удалено" при упавшем delete.
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    storage.get_or_create_user(-100, 555)
+    gw.delete_ok = False
+    await admin.mute_from_alert(-100, 555, "Админ", message_id=9)
+    note = gw.topic_messages[-1]["text"].lower()
+    assert "удалено" not in note
+    assert "вручную" in note
+
+
+async def test_mute_fallback_notice_when_note_send_fails(storage, gw, admin):
+    # HIGH (codex): мут прошел, а нотис с кнопкой не доставлен - юзер замучен
+    # без следа. Теперь шлется fallback-нотис с подсказкой /unmute.
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    storage.get_or_create_user(-100, 555)
+    gw.topic_ok = False
+    await admin.mute_from_alert(-100, 555, "Админ", message_id=9)
+    assert gw.muted == [(-100, 555)]
+    assert any("/unmute" in n["text"] for n in gw.notices)
+
+
+async def test_unmute_command(storage, gw, admin):
+    # /unmute <id> - независимый от кнопки путь восстановления.
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    storage.get_or_create_user(-100, 555)
+    storage.set_muted(-100, 555, True)
+    await admin.unmute(-100, 555, "Админ")
+    assert gw.unmuted == [(-100, 555)]
+
+
+async def test_stats_counts_mutes(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    storage.log_event(-100, 555, kind="mute", ts=100)
+    await admin.stats(-100, now=1000)
+    assert "мутов 1" in gw.topic_messages[-1]["text"]

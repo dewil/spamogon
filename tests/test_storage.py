@@ -144,3 +144,12 @@ def test_persistence_survives_reopen(tmp_path):
     st2 = Storage.connect(path)
     assert st2.get_chat(-100).title == "A"
     st2.close()
+
+
+def test_muted_flag_roundtrip(storage):
+    storage.get_or_create_user(-100, 555)
+    assert storage.is_muted(-100, 555) is False
+    storage.set_muted(-100, 555, True)
+    assert storage.is_muted(-100, 555) is True
+    storage.set_muted(-100, 555, False)
+    assert storage.is_muted(-100, 555) is False

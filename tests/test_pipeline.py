@@ -386,9 +386,9 @@ async def test_veteran_hard_hit_sends_alert_with_buttons(storage, chat):
     assert alert["topic_id"] == 7
     assert "казино" in alert["text"]
     labels = [b[0] for b in alert["buttons"]]
-    assert labels == ["Забанить", "Игнор"]
+    assert labels == ["Забанить", "Мут", "Игнор"]
     cbs = [b[1] for b in alert["buttons"]]
-    assert cbs == ["hban:-100:555:9", "rign:-100:555"]
+    assert cbs == ["hban:-100:555:9", "hmut:-100:555:9", "rign:-100:555"]
 
 
 async def test_veteran_clean_message_silent(storage, chat):

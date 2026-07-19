@@ -154,15 +154,34 @@ def veteran_ban_cb(chat_id: int, user_id: int, message_id: int) -> str:
     return f"hban:{chat_id}:{user_id}:{message_id}"
 
 
-_KNOWN = {"unban", "rban", "rign"}
+def veteran_mute_cb(chat_id: int, user_id: int, message_id: int) -> str:
+    """Кнопка «Мут» hard-алерта: удалить сообщение + замутить (мягче бана)."""
+    return f"hmut:{chat_id}:{user_id}:{message_id}"
+
+
+def unmute_cb(chat_id: int, user_id: int) -> str:
+    return f"unmute:{chat_id}:{user_id}"
+
+
+def mute_note(admin_name: str, user_id: int, *, deleted: bool = True) -> str:
+    # codex: не врать про удаление - при упавшем delete честно просим убрать руками.
+    tail = "(сообщение удалено)" if deleted else "(сообщение удалить не удалось - удалите вручную)"
+    return f"🔇 {admin_name} замутил id={user_id} {tail}."
+
+
+def unmute_note(admin_name: str) -> str:
+    return f"🔊 Размутил: {admin_name}"
+
+
+_KNOWN = {"unban", "rban", "rign", "unmute"}
+_KNOWN_WITH_MSG = {"hban", "hmut"}  # 4-частные: несут message_id
 
 
 def parse_cb(data: str) -> tuple | None:
     parts = data.split(":")
-    # hban - единственный 4-частный: (action, chat_id, user_id, message_id).
-    if parts[0] == "hban" and len(parts) == 4:
+    if parts[0] in _KNOWN_WITH_MSG and len(parts) == 4:
         try:
-            return "hban", int(parts[1]), int(parts[2]), int(parts[3])
+            return parts[0], int(parts[1]), int(parts[2]), int(parts[3])
         except ValueError:
             return None
     if len(parts) != 3 or parts[0] not in _KNOWN:

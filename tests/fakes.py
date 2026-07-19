@@ -16,9 +16,13 @@ class FakeGateway:
         self.topic_ok = topic_ok
         # ban_outcome, если задан, важнее ban_ok - им тесты выражают flood (429).
         self.ban_outcome = ban_outcome
+        self.mute_ok = True
+        self.unmute_ok = True
         self.deleted: list[tuple[int, int]] = []
         self.banned: list[tuple[int, int]] = []
         self.unbanned: list[tuple[int, int]] = []
+        self.muted: list[tuple[int, int]] = []
+        self.unmuted: list[tuple[int, int]] = []
         self.reports: list[dict] = []
         self.notices: list[dict] = []
         self.topic_messages: list[dict] = []
@@ -39,6 +43,14 @@ class FakeGateway:
     async def unban_member(self, chat_id, user_id):
         self.unbanned.append((chat_id, user_id))
         return self.unban_ok
+
+    async def mute_member(self, chat_id, user_id):
+        self.muted.append((chat_id, user_id))
+        return self.mute_ok
+
+    async def unmute_member(self, chat_id, user_id):
+        self.unmuted.append((chat_id, user_id))
+        return self.unmute_ok
 
     async def send_report(self, topic_id, text, unban_target=None):
         self.reports.append({"topic_id": topic_id, "text": text, "unban_target": unban_target})

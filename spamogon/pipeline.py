@@ -139,8 +139,10 @@ class Pipeline:
         await self._gw.forward_to_topic(chat.topic_id, msg.chat_id, msg.message_id)
         text = reports.veteran_alert(msg, phrase)
         buttons = [
-            # hban несёт message_id: кнопка банит И удаляет рекламное сообщение.
+            # hban/hmut несут message_id: оба удаляют рекламное сообщение;
+            # мут - мягкая альтернатива бану (старожил остаётся в чате).
             ("Забанить", reports.veteran_ban_cb(msg.chat_id, msg.user_id, msg.message_id)),
+            ("Мут", reports.veteran_mute_cb(msg.chat_id, msg.user_id, msg.message_id)),
             ("Игнор", reports.report_ignore_cb(msg.chat_id, msg.user_id)),
         ]
         delivered = False

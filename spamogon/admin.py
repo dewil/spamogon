@@ -12,6 +12,7 @@ from __future__ import annotations
 from . import reports
 from .config import Config
 from .gateway import BanOutcome, TelegramGateway
+from .models import UserStatus
 from .storage import Storage
 
 HELP_TEXT = (
@@ -22,6 +23,10 @@ HELP_TEXT = (
     "\n"
     "Новый чат подключается в РЕЖИМЕ ОБУЧЕНИЯ (только отчёты, без банов), пока "
     "бот не узнает завсегдатаев. Когда обкатал - переводи в боевой: /watch off.\n"
+    "\n"
+    "Старожилы тоже под присмотром: hard-фильтр (казино, ставки и т.п.) на "
+    "каждое сообщение; хит - алерт с кнопками Забанить/Мут/Игнор, сам бот "
+    "старожилов не трогает.\n"
     "\n"
     "В топике General:\n"
     "/addchat - подключить чаты, куда добавлен бот (владелец)\n"
@@ -38,6 +43,7 @@ HELP_TEXT = (
     "/approve <id> - пометить пользователя как своего\n"
     "/ban [id] | /spam [id] - забанить (ответом на форвард спама или по id)\n"
     "/unban <id> - разбанить\n"
+    "/unmute <id> - размутить\n"
     "\n"
     "В защищаемом чате:\n"
     "/report (ответом на спам) - пожаловаться боту на пропущенное сообщение"
@@ -299,6 +305,96 @@ class Admin:
             message_id=message_id,
         )
 
+    async def mute_from_alert(
+        self, chat_id: int, user_id: int, admin_name: str, message_id: int | None = None
+    ) -> None:
+        """Кнопка «Мут» hard-алерта: удалить сообщение + бессрочный мут.
+
+        Мягкая альтернатива бану для старожила: остаётся в чате, но молчит до
+        ручного размута. Статус в БД не меняется (approved), факт мута - флаг
+        muted; «Размутить» или /unmute возвращают право голоса.
+        """
+        chat = self._storage.get_chat(chat_id)
+        if chat is None:
+            return
+        user = self._storage.get_or_create_user(chat_id, user_id)
+        # codex-HIGH: restrictChatMember ПЕРЕЗАПИСЫВАЕТ banned-rights - мут
+        # забаненного снял бы бан. Отказ до любых действий.
+        if user.status == UserStatus.BANNED:
+            await self._gw.send_topic_message(
+                chat.topic_id, f"id={user_id} забанен - мут неприменим."
+            )
+            return
+        # Идемпотентность: второй клик «Мут» (два админа) не плодит события.
+        if self._storage.is_muted(chat_id, user_id):
+            await self._gw.send_topic_message(chat.topic_id, f"id={user_id} уже в муте.")
+            return
+        deleted = False
+        if message_id:
+            deleted = await self._gw.delete_message(chat_id, message_id)
+        ok = await self._gw.mute_member(chat_id, user_id)
+        if not ok:
+            await self._gw.send_topic_message(
+                chat.topic_id, f"Не удалось замутить {user_id}: у бота нет прав в чате."
+            )
+            return
+        self._storage.set_muted(chat_id, user_id, True)
+        self._storage.log_event(chat_id, user_id, kind="mute")
+        sent = await self._gw.send_topic_message(
+            chat.topic_id,
+            reports.mute_note(admin_name, user_id, deleted=deleted),
+            buttons=[("Размутить", reports.unmute_cb(chat_id, user_id))],
+        )
+        if not sent:
+            # codex-HIGH: мут без следа - юзер замучен, а кнопки нигде нет.
+            # Fallback-нотис с подсказкой команды восстановления.
+            await self._gw.send_notice(
+                chat.topic_id,
+                f"id={user_id} замучен, но нотис с кнопкой не доставлен - "
+                f"/unmute {user_id} в топике чата.",
+            )
+
+    async def _do_unmute(
+        self, chat_id: int, user_id: int, topic_id: int, admin_name: str
+    ) -> None:
+        user = self._storage.get_or_create_user(chat_id, user_id)
+        # codex-HIGH: stale-кнопка «Размутить» после более позднего бана сняла бы
+        # бан (restrict перезаписывает banned-rights) при BANNED в БД - слепая зона.
+        if user.status == UserStatus.BANNED:
+            await self._gw.send_topic_message(
+                topic_id, f"id={user_id} забанен - размут неприменим (см. «Разбанить»)."
+            )
+            return
+        ok = await self._gw.unmute_member(chat_id, user_id)
+        if not ok:
+            await self._gw.send_topic_message(
+                topic_id, f"Не удалось размутить {user_id}: у бота нет прав в чате."
+            )
+            return
+        was_muted = self._storage.is_muted(chat_id, user_id)
+        self._storage.set_muted(chat_id, user_id, False)
+        if was_muted:
+            self._storage.log_event(chat_id, user_id, kind="unmute")
+            await self._gw.send_topic_message(topic_id, reports.unmute_note(admin_name))
+        else:
+            await self._gw.send_topic_message(
+                topic_id, f"Ограничения с id={user_id} сняты (в муте не числился)."
+            )
+
+    async def unmute_button(self, chat_id: int, user_id: int, admin_name: str) -> None:
+        """Кнопка «Размутить» под нотисом о муте."""
+        chat = self._storage.get_chat(chat_id)
+        if chat is None:
+            return
+        await self._do_unmute(chat_id, user_id, chat.topic_id, admin_name)
+
+    async def unmute(self, chat_id: int, user_id: int, admin_name: str) -> None:
+        """Команда /unmute <user_id> - путь восстановления, независимый от кнопки."""
+        chat = self._storage.get_chat(chat_id)
+        if chat is None:
+            return
+        await self._do_unmute(chat_id, user_id, chat.topic_id, admin_name)
+
     async def report_ignore(self, chat_id: int, user_id: int, admin_name: str) -> None:
         """Кнопка «Игнор» под жалобой участника (US-009)."""
         chat = self._storage.get_chat(chat_id)
@@ -323,6 +419,6 @@ class Admin:
                 f"{label}: проверено {s['checked']}, "
                 f"банов {s['bans']} (CAS {s['bans_cas']} / LLM {s['bans_llm']}), "
                 f"разбанов {s['unbans']}, watch-детектов {s['watch_detects']}, "
-                f"hard-алертов {s['hard_alerts']}"
+                f"hard-алертов {s['hard_alerts']}, мутов {s['mutes']}"
             )
         await self._gw.send_topic_message(chat.topic_id, "\n".join(lines))

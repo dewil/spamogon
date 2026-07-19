@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS users (
     user_id   INTEGER NOT NULL,
     status    TEXT NOT NULL DEFAULT 'newcomer',
     msg_count INTEGER NOT NULL DEFAULT 0,
+    muted     INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (chat_id, user_id)
 );
 CREATE TABLE IF NOT EXISTS stopwords (
@@ -67,6 +68,12 @@ class Storage:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.executescript(SCHEMA)
+        # Миграция существующей БД: колонка muted появилась после первого релиза;
+        # CREATE TABLE IF NOT EXISTS её в старую таблицу не добавит.
+        try:
+            conn.execute("ALTER TABLE users ADD COLUMN muted INTEGER NOT NULL DEFAULT 0")
+        except sqlite3.OperationalError:
+            pass  # колонка уже есть
         conn.commit()
         return cls(conn)
 
@@ -196,6 +203,19 @@ class Storage:
             (status.value, chat_id, user_id),
         )
         self._conn.commit()
+
+    def set_muted(self, chat_id: int, user_id: int, muted: bool) -> None:
+        self._conn.execute(
+            "UPDATE users SET muted=? WHERE chat_id=? AND user_id=?",
+            (1 if muted else 0, chat_id, user_id),
+        )
+        self._conn.commit()
+
+    def is_muted(self, chat_id: int, user_id: int) -> bool:
+        row = self._conn.execute(
+            "SELECT muted FROM users WHERE chat_id=? AND user_id=?", (chat_id, user_id)
+        ).fetchone()
+        return bool(row["muted"]) if row is not None else False
 
     def approve_user(self, chat_id: int, user_id: int) -> None:
         self._set_status(chat_id, user_id, UserStatus.APPROVED)
@@ -331,6 +351,7 @@ class Storage:
             "unbans": 0,
             "watch_detects": 0,
             "hard_alerts": 0,
+            "mutes": 0,
         }
         for r in rows:
             kind, layer, n = r["kind"], r["layer"], r["n"]
@@ -348,6 +369,8 @@ class Storage:
                 agg["watch_detects"] += n
             elif kind == "hard_alert":
                 agg["hard_alerts"] += n
+            elif kind == "mute":
+                agg["mutes"] += n
         return agg
 
     def stats(self, chat_id: int, now: float | None = None, window_days: int = 7) -> dict:
