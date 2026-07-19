@@ -58,6 +58,9 @@ class Pipeline:
             return
         user = self._storage.get_or_create_user(msg.chat_id, msg.user_id)
         stopwords = self._storage.list_stopwords(msg.chat_id)
+        # Имя топика форум-чата едет в LLM через Signals (user-часть, данные) -
+        # см. filters.extract_signals; в операторский system_prompt не подмешиваем
+        # (codex: имя топика - недоверенный ввод, вектор prompt injection).
         decision = await evaluate(
             msg,
             user=user,

@@ -46,6 +46,8 @@ class IncomingMessage:
     is_service: bool = False
     author_name: str = ""
     author_username: str | None = None
+    # Имя топика форум-чата, если сообщение в топике и имя известно из кэша.
+    topic_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -73,3 +75,5 @@ class Signals:
     num_emoji: int = 0
     media_only: bool = False
     forwarded_from_channel: bool = False
+    # Имя топика форум-чата (недоверенные ДАННЫЕ для LLM, не инструкции).
+    topic_name: str | None = None

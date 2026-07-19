@@ -458,3 +458,36 @@ async def test_veteran_alert_send_failure_does_not_charge_throttle(storage, chat
     now["t"] += 1
     await pipe.handle_veteran(msg(text="казино два"), is_privileged=False)
     assert len(gw.topic_messages) == 2
+
+
+async def test_llm_receives_topic_in_signals_not_system_prompt(storage, chat):
+    # Прокидка имени топика в LLM: нюансы "что норм в этом топике" разруливает
+    # модель. codex: имя топика - недоверенный ввод (могут переименовать), ему
+    # не место в system prompt - едет в Signals (user-часть, данные).
+    seen = {}
+
+    async def llm(text, signals, system_prompt):
+        seen["signals"] = signals
+        seen["prompt"] = system_prompt
+        from spamogon.detection.llm import LlmVerdict
+        return LlmVerdict(False, "")
+
+    gw = FakeGateway()
+    await make(storage, gw, llm=llm).handle(
+        msg(topic_name="Барахолка"), is_privileged=False
+    )
+    assert seen["signals"].topic_name == "Барахолка"
+    assert "Барахолка" not in seen["prompt"]
+
+
+async def test_llm_no_topic_signal_when_absent(storage, chat):
+    seen = {}
+
+    async def llm(text, signals, system_prompt):
+        seen["signals"] = signals
+        from spamogon.detection.llm import LlmVerdict
+        return LlmVerdict(False, "")
+
+    gw = FakeGateway()
+    await make(storage, gw, llm=llm).handle(msg(), is_privileged=False)
+    assert seen["signals"].topic_name is None

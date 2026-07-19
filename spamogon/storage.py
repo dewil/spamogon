@@ -45,6 +45,13 @@ CREATE TABLE IF NOT EXISTS ban_intents (
     ts         REAL NOT NULL,
     PRIMARY KEY (chat_id, user_id)
 );
+CREATE TABLE IF NOT EXISTS topic_names (
+    chat_id  INTEGER NOT NULL,
+    topic_id INTEGER NOT NULL,
+    name     TEXT NOT NULL,
+    PRIMARY KEY (chat_id, topic_id)
+);
+
 CREATE TABLE IF NOT EXISTS events (
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
     chat_id INTEGER NOT NULL,
@@ -114,6 +121,7 @@ class Storage:
 
     def delete_chat(self, chat_id: int) -> None:
         self._conn.execute("DELETE FROM chats WHERE chat_id=?", (chat_id,))
+        self._conn.execute("DELETE FROM topic_names WHERE chat_id=?", (chat_id,))
         self._conn.commit()
 
     def set_watch(self, chat_id: int, on: bool) -> None:
@@ -203,6 +211,26 @@ class Storage:
             (status.value, chat_id, user_id),
         )
         self._conn.commit()
+
+    def set_topic_name(self, chat_id: int, topic_id: int, name: str) -> None:
+        """Кэш имен топиков защищаемых форум-чатов (для LLM-контекста).
+
+        Bot API не умеет "узнать имя топика по id" - имена собираются из
+        служебных сообщений forum_topic_created/edited и reply на корень треда.
+        Переименование топика - обычный upsert (forum_topic_edited).
+        """
+        self._conn.execute(
+            "INSERT OR REPLACE INTO topic_names (chat_id, topic_id, name) VALUES (?, ?, ?)",
+            (chat_id, topic_id, name),
+        )
+        self._conn.commit()
+
+    def get_topic_name(self, chat_id: int, topic_id: int) -> str | None:
+        row = self._conn.execute(
+            "SELECT name FROM topic_names WHERE chat_id=? AND topic_id=?",
+            (chat_id, topic_id),
+        ).fetchone()
+        return row["name"] if row is not None else None
 
     def set_muted(self, chat_id: int, user_id: int, muted: bool) -> None:
         self._conn.execute(

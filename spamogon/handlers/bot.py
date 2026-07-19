@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, ChatMemberUpdated, Message
@@ -36,6 +38,11 @@ def to_incoming(m: Message) -> IncomingMessage:
         or m.new_chat_photo
         or m.group_chat_created
         or m.forum_topic_created
+        or getattr(m, "forum_topic_edited", None)
+        or getattr(m, "forum_topic_closed", None)
+        or getattr(m, "forum_topic_reopened", None)
+        or getattr(m, "general_forum_topic_hidden", None)
+        or getattr(m, "general_forum_topic_unhidden", None)
     )
     has_media = any(getattr(m, attr, None) for attr in _MEDIA_ATTRS)
     u = m.from_user
@@ -50,6 +57,47 @@ def to_incoming(m: Message) -> IncomingMessage:
         author_name=u.full_name if u else "",
         author_username=u.username if u else None,
     )
+
+
+def _harvest_topic_name(message: Message, storage: Storage) -> None:
+    """Собрать имя топика из служебных сообщений и reply на корень треда.
+
+    Bot API не отдаёт имя топика по id, поэтому кэшируем из того, что видим:
+    forum_topic_created (создание), forum_topic_edited (переименование - имя
+    обновится само), forum_topic_created внутри reply_to_message (обычное
+    сообщение в топике, где reply указывает на корень треда).
+    """
+    thread_id = getattr(message, "message_thread_id", None)
+    if not thread_id or not getattr(message, "is_topic_message", None):
+        return
+    created = getattr(message, "forum_topic_created", None)
+    if created is not None and getattr(created, "name", None):
+        storage.set_topic_name(message.chat.id, thread_id, created.name)
+        return
+    edited = getattr(message, "forum_topic_edited", None)
+    if edited is not None and getattr(edited, "name", None):
+        storage.set_topic_name(message.chat.id, thread_id, edited.name)
+        return
+    # codex-HIGH: forum_topic_created в reply на корень несёт ИСХОДНОЕ имя
+    # топика - поздний reply откатил бы rename. Поэтому seed-if-absent:
+    # авторитетны только created/edited, reply лишь заполняет пустоту.
+    if storage.get_topic_name(message.chat.id, thread_id) is not None:
+        return
+    reply = getattr(message, "reply_to_message", None)
+    root = getattr(reply, "forum_topic_created", None) if reply is not None else None
+    if root is not None and getattr(root, "name", None):
+        storage.set_topic_name(message.chat.id, thread_id, root.name)
+
+
+def _incoming_with_topic(message: Message, storage: Storage) -> IncomingMessage:
+    """to_incoming + имя топика из кэша (для LLM-контекста)."""
+    incoming = to_incoming(message)
+    thread_id = getattr(message, "message_thread_id", None)
+    if thread_id and getattr(message, "is_topic_message", None):
+        name = storage.get_topic_name(message.chat.id, thread_id)
+        if name:
+            incoming = dataclasses.replace(incoming, topic_name=name)
+    return incoming
 
 
 async def process_message(
@@ -68,13 +116,21 @@ async def process_message(
     `/` тоже проходят лесенку (A-001). Edit перепроверяется, но не инкрементит
     счетчик новичка (A-004).
     """
+    # Харвест имен топиков - только для привязанных чатов (codex: иначе таблица
+    # копит имена из чатов, где бот сидит без /addchat).
+    if storage.get_chat(message.chat.id) is not None:
+        _harvest_topic_name(message, storage)
     if message.from_user is None or message.from_user.is_bot:
         return  # sender_chat/анонимы (A-002) и боты не проверяются
+    incoming = _incoming_with_topic(message, storage)
+    if incoming.is_service:
+        # codex: сервисные (created/edited/closed/...) не должны создавать
+        # user-запись и дергать сетевой get_chat_member - ранний выход.
+        return
     user = storage.get_or_create_user(message.chat.id, message.from_user.id)
     if user.status.value == "approved":
         # Этап-2: старожил не выпадает из детекции навсегда - каждое его
         # сообщение идёт через дешёвый hard-фильтр (алерт с кнопками, не бан).
-        incoming = to_incoming(message)
         if hard_hit(incoming.text) is None:
             return  # дешёвый пре-чек ДО сетевого get_chat_member
         is_priv = await _is_privileged(bot, message.chat.id, message.from_user.id, config)
@@ -82,7 +138,6 @@ async def process_message(
         return
     if user.status.value != "newcomer":
         return  # banned - лесенка все равно пропустит
-    incoming = to_incoming(message)
     is_priv = await _is_privileged(bot, message.chat.id, message.from_user.id, config)
     await pipeline.handle(incoming, is_privileged=is_priv, count_clean=not is_edit)
 

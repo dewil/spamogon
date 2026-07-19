@@ -152,3 +152,86 @@ async def test_approved_clean_message_no_side_effects(storage):
         pipeline=pipe, config=CFG,
     )
     assert gw.topic_messages == [] and gw.banned == []
+
+
+# --- прокидка имени топика в LLM-контекст -----------------------------------
+
+
+async def test_topic_rename_service_message_updates_cache(storage):
+    storage.add_chat(chat_id=-100, topic_id=7, title="Чат")
+    gw = FakeGateway()
+    pipe = _pipe(storage, gw, llm=ham())
+    m = _msg(text=None, message_thread_id=55, is_topic_message=True)
+    m.forum_topic_edited = SimpleNamespace(name="Новое имя")
+    await process_message(m, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
+    assert storage.get_topic_name(-100, 55) == "Новое имя"
+    # служебное сообщение не считается сообщением новичка
+    assert storage.get_or_create_user(-100, 555).msg_count == 0
+
+
+async def test_topic_name_harvested_from_thread_root_reply(storage):
+    # Имя существующего топика добывается из reply на корень треда.
+    storage.add_chat(chat_id=-100, topic_id=7, title="Чат")
+    gw = FakeGateway()
+    pipe = _pipe(storage, gw, llm=ham())
+    m = _msg(text="привет", message_thread_id=55, is_topic_message=True)
+    m.reply_to_message = SimpleNamespace(forum_topic_created=SimpleNamespace(name="Помощь"))
+    await process_message(m, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
+    assert storage.get_topic_name(-100, 55) == "Помощь"
+
+
+async def test_message_in_known_topic_feeds_llm_with_name(storage):
+    storage.add_chat(chat_id=-100, topic_id=7, title="Чат")
+    storage.set_topic_name(-100, 55, "Барахолка")
+    seen = {}
+
+    async def llm(text, signals, system_prompt):
+        seen["signals"] = signals
+        from spamogon.detection.llm import LlmVerdict
+        return LlmVerdict(False, "")
+
+    gw = FakeGateway()
+    pipe = _pipe(storage, gw, llm=llm)
+    m = _msg(text="продам колесо", message_thread_id=55, is_topic_message=True)
+    await process_message(m, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
+    assert seen["signals"].topic_name == "Барахолка"
+
+
+async def test_late_root_reply_does_not_revert_rename(storage):
+    # codex-HIGH: forum_topic_created в reply на корень несет ИСХОДНОЕ имя -
+    # после rename поздний reply не должен откатывать новое имя (seed-if-absent).
+    storage.add_chat(chat_id=-100, topic_id=7, title="Чат")
+    storage.set_topic_name(-100, 55, "Новое имя")  # после rename
+    gw = FakeGateway()
+    pipe = _pipe(storage, gw, llm=ham())
+    m = _msg(text="привет", message_thread_id=55, is_topic_message=True)
+    m.reply_to_message = SimpleNamespace(forum_topic_created=SimpleNamespace(name="Старое имя"))
+    await process_message(m, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
+    assert storage.get_topic_name(-100, 55) == "Новое имя"
+
+
+async def test_no_harvest_for_unprotected_chat(storage):
+    # codex: имена не копятся из чатов, не привязанных /addchat.
+    gw = FakeGateway()
+    pipe = _pipe(storage, gw, llm=ham())
+    m = _msg(text=None, message_thread_id=55, is_topic_message=True)
+    m.forum_topic_edited = SimpleNamespace(name="Имя")
+    await process_message(m, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
+    assert storage.get_topic_name(-100, 55) is None
+
+
+async def test_thread_without_topic_flag_gets_no_topic_name(storage):
+    storage.add_chat(chat_id=-100, topic_id=7, title="Чат")
+    storage.set_topic_name(-100, 55, "Барахолка")
+    seen = {}
+
+    async def llm(text, signals, system_prompt):
+        seen["signals"] = signals
+        from spamogon.detection.llm import LlmVerdict
+        return LlmVerdict(False, "")
+
+    gw = FakeGateway()
+    pipe = _pipe(storage, gw, llm=llm)
+    m = _msg(text="привет", message_thread_id=55)  # is_topic_message отсутствует
+    await process_message(m, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
+    assert seen["signals"].topic_name is None

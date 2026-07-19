@@ -153,3 +153,18 @@ def test_muted_flag_roundtrip(storage):
     assert storage.is_muted(-100, 555) is True
     storage.set_muted(-100, 555, False)
     assert storage.is_muted(-100, 555) is False
+
+
+def test_topic_names_upsert_and_rename(storage):
+    assert storage.get_topic_name(-100, 5) is None
+    storage.set_topic_name(-100, 5, "Барахолка")
+    assert storage.get_topic_name(-100, 5) == "Барахолка"
+    storage.set_topic_name(-100, 5, "Продажи")  # переименование - перезапись
+    assert storage.get_topic_name(-100, 5) == "Продажи"
+
+
+def test_delete_chat_clears_topic_names(storage):
+    storage.add_chat(chat_id=-100, topic_id=7, title="A")
+    storage.set_topic_name(-100, 55, "Барахолка")
+    storage.delete_chat(-100)
+    assert storage.get_topic_name(-100, 55) is None
