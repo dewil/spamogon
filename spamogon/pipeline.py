@@ -106,6 +106,8 @@ class Pipeline:
         self._storage.log_event(msg.chat_id, msg.user_id, kind="check", layer=decision.layer)
         if fresh_chat.watch:
             await self._watch_detect(msg, fresh_chat.topic_id, decision)
+        elif fresh_chat.action == "mute":
+            await self._enforce_mute(msg, fresh_chat.topic_id, decision)
         else:
             await self._enforce_ban(msg, fresh_chat.topic_id, decision)
 
@@ -163,6 +165,56 @@ class Pipeline:
         if delivered:
             # Событие пишем только по факту доставленного алерта.
             self._storage.log_event(msg.chat_id, msg.user_id, kind="hard_alert", layer="hard")
+
+    async def _enforce_mute(self, msg, topic_id, decision) -> None:
+        """Auto-mute (действие чата "mute"): удалить + замутить вместо бана.
+
+        Без intent-механики намеренно: статус остаётся NEWCOMER, поэтому
+        сорвавшийся мут (сбой/краш) самоизлечивается - следующее сообщение
+        спамера снова детектится и мут повторяется. Эскалация - кнопкой
+        "Забанить" в отчёте.
+        """
+        # codex-HIGH: атомарный claim через оптимистичный set_muted ДО await -
+        # конкурентное второе спам-сообщение того же юзера видит muted и выходит
+        # (один event loop, между проверкой и записью нет await). Заодно закрывает
+        # crash-окно "restrict прошёл, а set_muted не успел": с оптимистичным
+        # порядком БД становится консистентной ДО сетевого вызова, при сорванном
+        # restrict мут повторится на следующем сообщении (юзер писать может).
+        if self._storage.is_muted(msg.chat_id, msg.user_id):
+            return
+        self._storage.set_muted(msg.chat_id, msg.user_id, True)
+        await self._gw.delete_message(msg.chat_id, msg.message_id)
+        ok = await self._gw.mute_member(msg.chat_id, msg.user_id)
+        if not ok:
+            self._storage.set_muted(msg.chat_id, msg.user_id, False)  # откат claim
+            await self._gw.send_notice(
+                topic_id, f"Не удалось замутить {msg.user_id}: у бота нет прав в чате."
+            )
+            return
+        # codex-MEDIUM: за время сетевого restrict админ мог approve - approved
+        # не должен остаться в бессрочном муте. Компенсируем размутом.
+        if self._storage.get_or_create_user(msg.chat_id, msg.user_id).status == UserStatus.APPROVED:
+            self._storage.set_muted(msg.chat_id, msg.user_id, False)
+            await self._gw.unmute_member(msg.chat_id, msg.user_id)
+            await self._gw.send_notice(
+                topic_id,
+                f"Мут id={msg.user_id} снят: админ одобрил пользователя во время мута.",
+            )
+            return
+        self._storage.log_event(msg.chat_id, msg.user_id, kind="mute", layer=decision.layer)
+        text = reports.mute_action_report(msg, decision.layer, decision.reason)
+        buttons = [
+            ("Размутить", reports.unmute_cb(msg.chat_id, msg.user_id)),
+            ("Забанить", reports.report_ban_cb(msg.chat_id, msg.user_id)),
+        ]
+        sent = await self._gw.send_topic_message(topic_id, text, buttons=buttons)
+        if not sent:
+            # codex-HIGH: тихий бессрочный мут без кнопки - fallback-нотис.
+            await self._gw.send_notice(
+                topic_id,
+                f"id={msg.user_id} замучен, но отчёт с кнопками не доставлен - "
+                f"/unmute {msg.user_id} для размута.",
+            )
 
     async def _watch_detect(self, msg, topic_id, decision) -> None:
         self._storage.log_event(msg.chat_id, msg.user_id, kind="watch_detect", layer=decision.layer)

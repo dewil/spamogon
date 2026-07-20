@@ -23,6 +23,8 @@ class Chat:
     title: str
     watch: bool = False
     llm_prompt: str | None = None
+    # Действие на спам новичка: "ban" (дефолт) или "mute" (мягкий режим).
+    action: str = "ban"
 
 
 @dataclass(frozen=True)

@@ -412,6 +412,17 @@ def _register_admin(router: Router, storage: Storage, admin: Admin, gateway, con
             return
         await admin.watch(chat.chat_id, arg == "on")
 
+    @router.message(Command("action"))
+    async def cmd_action(message: Message, command: CommandObject):
+        chat = chat_for_topic(message)
+        if chat is None:
+            return
+        arg = (command.args or "").strip().lower()
+        if arg not in ("ban", "mute"):
+            await gateway.send_topic_message(chat.topic_id, "Использование: /action ban|mute")
+            return
+        await admin.action(chat.chat_id, arg)
+
     @router.message(Command("setprompt"))
     async def cmd_setprompt(message: Message, command: CommandObject):
         chat = chat_for_topic(message)

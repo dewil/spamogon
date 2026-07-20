@@ -17,7 +17,8 @@ CREATE TABLE IF NOT EXISTS chats (
     topic_id   INTEGER NOT NULL,
     title      TEXT NOT NULL,
     watch      INTEGER NOT NULL DEFAULT 0,
-    llm_prompt TEXT
+    llm_prompt TEXT,
+    action     TEXT NOT NULL DEFAULT 'ban'
 );
 CREATE TABLE IF NOT EXISTS users (
     chat_id   INTEGER NOT NULL,
@@ -81,6 +82,7 @@ class Storage:
         for ddl in (
             "ALTER TABLE users ADD COLUMN muted INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN username TEXT",
+            "ALTER TABLE chats ADD COLUMN action TEXT NOT NULL DEFAULT 'ban'",
         ):
             try:
                 conn.execute(ddl)
@@ -100,11 +102,12 @@ class Storage:
         # watch для нового чата берётся из watch_default; при повторном добавлении
         # COALESCE сохраняет уже выставленный оператором режим, а не сбрасывает его.
         self._conn.execute(
-            "INSERT OR REPLACE INTO chats (chat_id, topic_id, title, watch, llm_prompt) "
+            "INSERT OR REPLACE INTO chats (chat_id, topic_id, title, watch, llm_prompt, action) "
             "VALUES (?, ?, ?, "
             "COALESCE((SELECT watch FROM chats WHERE chat_id=?), ?), "
-            "(SELECT llm_prompt FROM chats WHERE chat_id=?))",
-            (chat_id, topic_id, title, chat_id, 1 if watch_default else 0, chat_id),
+            "(SELECT llm_prompt FROM chats WHERE chat_id=?), "
+            "COALESCE((SELECT action FROM chats WHERE chat_id=?), 'ban'))",
+            (chat_id, topic_id, title, chat_id, 1 if watch_default else 0, chat_id, chat_id),
         )
         self._conn.commit()
 
@@ -132,6 +135,13 @@ class Storage:
     def set_watch(self, chat_id: int, on: bool) -> None:
         self._conn.execute(
             "UPDATE chats SET watch=? WHERE chat_id=?", (1 if on else 0, chat_id)
+        )
+        self._conn.commit()
+
+    def set_action(self, chat_id: int, action: str) -> None:
+        """Действие на спам новичка: "ban" | "mute" (auto-mute)."""
+        self._conn.execute(
+            "UPDATE chats SET action=? WHERE chat_id=?", (action, chat_id)
         )
         self._conn.commit()
 
@@ -287,6 +297,11 @@ class Storage:
 
     def ban_user(self, chat_id: int, user_id: int) -> None:
         self._set_status(chat_id, user_id, UserStatus.BANNED)
+        # Бан главнее мута: флаг чистим, иначе после разбана ложное "уже в муте".
+        self._conn.execute(
+            "UPDATE users SET muted=0 WHERE chat_id=? AND user_id=?", (chat_id, user_id)
+        )
+        self._conn.commit()
 
     def mark_banned(self, chat_id: int, user_id: int) -> bool:
         """Условно выставить BANNED: только если статус ещё не approved (B-002).
@@ -296,8 +311,9 @@ class Storage:
         затирается - уважаем более позднее решение админа, а не старую ban-ветку.
         """
         self.get_or_create_user(chat_id, user_id)
+        # Бан главнее мута (muted=0 тем же UPDATE) - см. ban_user.
         cur = self._conn.execute(
-            "UPDATE users SET status=? WHERE chat_id=? AND user_id=? AND status!=?",
+            "UPDATE users SET status=?, muted=0 WHERE chat_id=? AND user_id=? AND status!=?",
             (UserStatus.BANNED.value, chat_id, user_id, UserStatus.APPROVED.value),
         )
         self._conn.commit()
@@ -467,6 +483,7 @@ def _chat(row: sqlite3.Row | None) -> Chat | None:
         title=row["title"],
         watch=bool(row["watch"]),
         llm_prompt=row["llm_prompt"],
+        action=row["action"] if "action" in row.keys() else "ban",
     )
 
 

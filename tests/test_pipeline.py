@@ -635,3 +635,101 @@ async def test_reconcile_skips_inflight_enforce(storage, chat):
     await pipe.reconcile_pending_bans()
     assert gw.banned == []
     assert len(storage.list_ban_intents()) == 1
+
+
+# --- auto-mute: per-chat действие mute вместо бана --------------------------
+
+
+async def test_mute_action_mutes_instead_of_ban(storage, chat):
+    storage.set_action(-100, "mute")
+    gw = FakeGateway()
+    await make(storage, gw, llm=spam()).handle(msg(), is_privileged=False)
+    assert gw.deleted == [(-100, 9)]
+    assert gw.muted == [(-100, 555)]
+    assert gw.banned == []
+    assert storage.is_muted(-100, 555) is True
+    # статус остается newcomer: сорвавшийся мут самоизлечится на след. сообщении
+    assert storage.get_or_create_user(-100, 555).status == UserStatus.NEWCOMER
+    rep = gw.topic_messages[-1]
+    labels = [b[0] for b in rep["buttons"]]
+    assert labels == ["Размутить", "Забанить"]
+
+
+async def test_mute_action_failure_honest_notice(storage, chat):
+    storage.set_action(-100, "mute")
+    gw = FakeGateway()
+    gw.mute_ok = False
+    await make(storage, gw, llm=spam()).handle(msg(), is_privileged=False)
+    assert storage.is_muted(-100, 555) is False
+    texts = " ".join(n["text"] for n in gw.notices + gw.topic_messages)
+    assert "не удалось" in texts.lower()
+
+
+async def test_mute_action_watch_mode_still_only_reports(storage, chat):
+    storage.set_action(-100, "mute")
+    storage.set_watch(-100, True)
+    gw = FakeGateway()
+    await make(storage, gw, llm=spam()).handle(msg(), is_privileged=False)
+    assert gw.muted == [] and gw.banned == [] and gw.deleted == []
+    assert len(gw.reports) == 1  # только watch-отчет
+
+
+async def test_mute_action_counts_in_stats(storage, chat):
+    storage.set_action(-100, "mute")
+    gw = FakeGateway()
+    await make(storage, gw, llm=spam()).handle(msg(), is_privileged=False)
+    assert storage.stats(-100, now=10_000)["all"]["mutes"] == 1
+
+
+async def test_double_mute_concurrent_messages_single_report(storage, chat):
+    # codex-HIGH: два быстрых спам-сообщения не должны дать два мута/отчета.
+    storage.set_action(-100, "mute")
+    gw = FakeGateway()
+    pipe = make(storage, gw, llm=spam())
+    await pipe.handle(msg(message_id=9), is_privileged=False)
+    await pipe.handle(msg(message_id=10), is_privileged=False)
+    assert gw.muted == [(-100, 555)]  # один мут
+    mute_reports = [m for m in gw.topic_messages if "Мут" in m["text"]]
+    assert len(mute_reports) == 1
+
+
+async def test_mute_report_failure_fallback_notice(storage, chat):
+    # codex-HIGH: недоставленный отчет не оставляет тихий бессрочный мут -
+    # fallback-нотис с подсказкой /unmute.
+    storage.set_action(-100, "mute")
+    gw = FakeGateway(topic_ok=False)
+    await make(storage, gw, llm=spam()).handle(msg(), is_privileged=False)
+    assert storage.is_muted(-100, 555) is True
+    assert any("/unmute" in n["text"] for n in gw.notices)
+
+
+class ApproveDuringMuteGateway(FakeGateway):
+    """Админ жмет approve, пока сетевой restrict в полете."""
+
+    def __init__(self, storage):
+        super().__init__()
+        self._storage = storage
+
+    async def mute_member(self, chat_id, user_id):
+        self._storage.approve_user(chat_id, user_id)
+        return await super().mute_member(chat_id, user_id)
+
+
+async def test_mute_compensated_on_concurrent_approve(storage, chat):
+    # codex-MEDIUM: approve во время restrict - компенсирующий размут, approved
+    # не остается в бессрочном муте.
+    storage.set_action(-100, "mute")
+    gw = ApproveDuringMuteGateway(storage)
+    await make(storage, gw, llm=spam()).handle(msg(), is_privileged=False)
+    assert gw.unmuted == [(-100, 555)]
+    assert storage.is_muted(-100, 555) is False
+    assert storage.get_or_create_user(-100, 555).status == UserStatus.APPROVED
+
+
+async def test_cas_spammer_in_mute_mode_gets_muted(storage, chat):
+    # Политика (осознанная): действие чата едино для всех слоев - CAS-спамер в
+    # mute-режиме мутится, не банится. Эскалация кнопкой.
+    storage.set_action(-100, "mute")
+    gw = FakeGateway()
+    await make(storage, gw, cas=cas_result(True)).handle(msg(), is_privileged=False)
+    assert gw.muted == [(-100, 555)] and gw.banned == []

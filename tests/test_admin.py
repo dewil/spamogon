@@ -445,3 +445,19 @@ async def test_stats_counts_mutes(storage, gw, admin):
     storage.log_event(-100, 555, kind="mute", ts=100)
     await admin.stats(-100, now=1000)
     assert "мутов 1" in gw.topic_messages[-1]["text"]
+
+
+async def test_action_command_switches_mode(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    await admin.action(-100, "mute")
+    assert storage.get_chat(-100).action == "mute"
+    assert "mute" in gw.topic_messages[-1]["text"].lower()
+    await admin.action(-100, "ban")
+    assert storage.get_chat(-100).action == "ban"
+
+
+async def test_chats_lists_action_mode(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    storage.set_action(-100, "mute")
+    await admin.list_chats(reply_topic=GENERAL)
+    assert "mute" in gw.topic_messages[-1]["text"]

@@ -193,3 +193,23 @@ def test_user_model_carries_username(storage):
     assert storage.get_or_create_user(-100, 555).username == "vasya"
     storage.clear_username(-100, 555)
     assert storage.get_or_create_user(-100, 555).username is None
+
+
+def test_chat_action_default_ban_and_set(storage):
+    storage.add_chat(chat_id=-100, topic_id=7, title="A")
+    assert storage.get_chat(-100).action == "ban"
+    storage.set_action(-100, "mute")
+    assert storage.get_chat(-100).action == "mute"
+
+
+def test_ban_clears_muted_flag(storage):
+    # codex-MEDIUM: бан главнее мута - флаг muted чистится (иначе после разбана
+    # ложное "уже в муте").
+    storage.get_or_create_user(-100, 555)
+    storage.set_muted(-100, 555, True)
+    storage.ban_user(-100, 555)
+    assert storage.is_muted(-100, 555) is False
+    storage.get_or_create_user(-100, 556)
+    storage.set_muted(-100, 556, True)
+    assert storage.mark_banned(-100, 556) is True
+    assert storage.is_muted(-100, 556) is False

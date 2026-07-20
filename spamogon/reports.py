@@ -112,6 +112,19 @@ def report_forward(
     return body + suffix
 
 
+def mute_action_report(msg: IncomingMessage, layer: str, reason: str) -> str:
+    """Отчёт auto-mute (действие чата "mute"): мут вместо бана, с эскалацией."""
+    label = _LAYER_LABEL.get(layer, layer.upper() if layer else "-")
+    lines = [
+        f"🔇 Мут [{label}]",
+        f"Пользователь: {_identity(msg)}",
+        f"Причина: {reason}",
+        "Сообщение:",
+        _quote(msg.text),
+    ]
+    return _clamp("\n".join(lines))
+
+
 def veteran_alert(msg: IncomingMessage, phrase: str) -> str:
     """Алерт hard-фильтра на approved-пользователя (этап-2, фича 1).
 

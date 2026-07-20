@@ -36,6 +36,7 @@ HELP_TEXT = (
     "\n"
     "В топике конкретного чата:\n"
     "/watch on|off - обучение / боевой режим\n"
+    "/action ban|mute - что делать со спамом новичка: бан или мут (мягче)\n"
     "/stats - статистика по чату\n"
     "/setprompt <текст> - доп. инструкция LLM для этого чата\n"
     "/prompt - показать текущий промпт\n"
@@ -114,7 +115,7 @@ class Admin:
         lines = ["Подключенные чаты:"]
         for c in chats:
             mode = "watch" if c.watch else "active"
-            lines.append(f"• «{c.title}» (id={c.chat_id}) - {mode}")
+            lines.append(f"• «{c.title}» (id={c.chat_id}) - {mode}, действие: {c.action}")
         await self._gw.send_topic_message(reply_topic, "\n".join(lines))
 
     async def delchat(self, issuer_id: int, chat_id: int, reply_topic: int) -> None:
@@ -169,6 +170,19 @@ class Admin:
         if chat is None:
             return
         await self._do_unban(chat_id, user_id, chat.topic_id, admin_name)
+
+    async def action(self, chat_id: int, mode: str) -> None:
+        """Действие на спам новичка (/action ban|mute): auto-mute вместо бана."""
+        chat = self._storage.get_chat(chat_id)
+        if chat is None:
+            return
+        self._storage.set_action(chat_id, mode)
+        label = (
+            "mute (мут вместо бана, эскалация кнопкой)" if mode == "mute" else "ban (бан)"
+        )
+        await self._gw.send_topic_message(
+            chat.topic_id, f"Действие на спам новичков: {label}."
+        )
 
     # --- US-006: per-chat LLM-промпт -------------------------------------
 
