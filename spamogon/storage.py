@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS users (
     status    TEXT NOT NULL DEFAULT 'newcomer',
     msg_count INTEGER NOT NULL DEFAULT 0,
     muted     INTEGER NOT NULL DEFAULT 0,
+    username  TEXT,
     PRIMARY KEY (chat_id, user_id)
 );
 CREATE TABLE IF NOT EXISTS stopwords (
@@ -77,10 +78,14 @@ class Storage:
         conn.executescript(SCHEMA)
         # Миграция существующей БД: колонка muted появилась после первого релиза;
         # CREATE TABLE IF NOT EXISTS её в старую таблицу не добавит.
-        try:
-            conn.execute("ALTER TABLE users ADD COLUMN muted INTEGER NOT NULL DEFAULT 0")
-        except sqlite3.OperationalError:
-            pass  # колонка уже есть
+        for ddl in (
+            "ALTER TABLE users ADD COLUMN muted INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN username TEXT",
+        ):
+            try:
+                conn.execute(ddl)
+            except sqlite3.OperationalError:
+                pass  # колонка уже есть
         conn.commit()
         return cls(conn)
 
@@ -232,6 +237,38 @@ class Storage:
         ).fetchone()
         return row["name"] if row is not None else None
 
+    def remember_username(self, chat_id: int, user_id: int, username: str) -> None:
+        """Запомнить username юзера для резолва @name в командах (R6).
+
+        Username мог освободиться и достаться другому - отбираем его у прежнего
+        владельца в этом чате, резолв всегда идет на последнего носителя.
+        """
+        self._conn.execute(
+            "UPDATE users SET username=NULL "
+            "WHERE chat_id=? AND username=? COLLATE NOCASE AND user_id!=?",
+            (chat_id, username, user_id),
+        )
+        self._conn.execute(
+            "UPDATE users SET username=? WHERE chat_id=? AND user_id=?",
+            (username, chat_id, user_id),
+        )
+        self._conn.commit()
+
+    def clear_username(self, chat_id: int, user_id: int) -> None:
+        """Юзер снёс username - резолв @name не должен бить по нему (R6-fix)."""
+        self._conn.execute(
+            "UPDATE users SET username=NULL WHERE chat_id=? AND user_id=?",
+            (chat_id, user_id),
+        )
+        self._conn.commit()
+
+    def lookup_username(self, chat_id: int, username: str) -> int | None:
+        row = self._conn.execute(
+            "SELECT user_id FROM users WHERE chat_id=? AND username=? COLLATE NOCASE",
+            (chat_id, username),
+        ).fetchone()
+        return row["user_id"] if row is not None else None
+
     def set_muted(self, chat_id: int, user_id: int, muted: bool) -> None:
         self._conn.execute(
             "UPDATE users SET muted=? WHERE chat_id=? AND user_id=?",
@@ -311,10 +348,19 @@ class Storage:
         )
         self._conn.commit()
 
-    def list_ban_intents(self) -> list[BanIntent]:
-        rows = self._conn.execute(
-            "SELECT chat_id, user_id, layer, reason, message_id FROM ban_intents ORDER BY ts"
-        ).fetchall()
+    def list_ban_intents(self, older_than_ts: float | None = None) -> list[BanIntent]:
+        """Намерения бана; older_than_ts - только созданные ДО этой метки (R2:
+        grace-окно, чтобы runtime-reconcile не воевал с in-flight enforce)."""
+        if older_than_ts is None:
+            rows = self._conn.execute(
+                "SELECT chat_id, user_id, layer, reason, message_id, ts FROM ban_intents ORDER BY ts"
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT chat_id, user_id, layer, reason, message_id, ts FROM ban_intents "
+                "WHERE ts <= ? ORDER BY ts",
+                (older_than_ts,),
+            ).fetchall()
         return [
             BanIntent(
                 chat_id=r["chat_id"],
@@ -322,6 +368,7 @@ class Storage:
                 layer=r["layer"],
                 reason=r["reason"],
                 message_id=r["message_id"],
+                ts=r["ts"],
             )
             for r in rows
         ]
@@ -429,4 +476,5 @@ def _user(row: sqlite3.Row) -> User:
         user_id=row["user_id"],
         status=UserStatus(row["status"]),
         msg_count=row["msg_count"],
+        username=row["username"] if "username" in row.keys() else None,
     )

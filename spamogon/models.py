@@ -31,6 +31,8 @@ class User:
     user_id: int
     status: UserStatus
     msg_count: int
+    # Последний известный username (R6): для резолва @name и гейта записи.
+    username: str | None = None
 
 
 @dataclass(frozen=True)
@@ -63,6 +65,8 @@ class BanIntent:
     layer: str | None
     reason: str
     message_id: int
+    # Момент создания намерения (R4: TTL ретраев отчёта, R2: grace-окно).
+    ts: float = 0.0
 
 
 @dataclass(frozen=True)

@@ -117,10 +117,18 @@ class ReportHandler:
             ("Забанить", reports.report_ban_cb(reported.chat_id, reported.user_id)),
             ("Игнор", reports.report_ignore_cb(reported.chat_id, reported.user_id)),
         ]
-        # C-007: не проглатываем ошибку отправки молча - жалоба должна дойти либо
-        # оставить след в логе, а не бесследно исчезнуть (её глотает except в bot).
+        # C-007 + R5: не проглатываем отказ отправки молча. Gateway гасит ошибки
+        # API в False - один ретрай, затем громкий след в логе (жалоба не должна
+        # бесследно исчезнуть).
         try:
-            await self._gw.send_topic_message(chat.topic_id, text, buttons=buttons)
+            sent = await self._gw.send_topic_message(chat.topic_id, text, buttons=buttons)
+            if not sent:
+                sent = await self._gw.send_topic_message(chat.topic_id, text, buttons=buttons)
+            if not sent:
+                log.error(
+                    "Жалоба не доставлена в топик после ретрая (chat=%s, target=%s)",
+                    reported.chat_id, reported.user_id,
+                )
         except Exception:
             log.exception("Не удалось отправить жалобу в топик (chat=%s)", reported.chat_id)
             raise

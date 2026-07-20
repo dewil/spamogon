@@ -168,3 +168,28 @@ def test_delete_chat_clears_topic_names(storage):
     storage.set_topic_name(-100, 55, "Барахолка")
     storage.delete_chat(-100)
     assert storage.get_topic_name(-100, 55) is None
+
+
+def test_username_remember_and_lookup(storage):
+    storage.get_or_create_user(-100, 555)
+    storage.remember_username(-100, 555, "vasya")
+    assert storage.lookup_username(-100, "vasya") == 555
+    assert storage.lookup_username(-100, "VASYA") == 555  # регистронезависимо
+    assert storage.lookup_username(-100, "nope") is None
+
+
+def test_username_reassignment_moves_to_new_owner(storage):
+    # username освободили и занял другой юзер - резолв идет на нового владельца
+    storage.get_or_create_user(-100, 1)
+    storage.get_or_create_user(-100, 2)
+    storage.remember_username(-100, 1, "nick")
+    storage.remember_username(-100, 2, "nick")
+    assert storage.lookup_username(-100, "nick") == 2
+
+
+def test_user_model_carries_username(storage):
+    storage.get_or_create_user(-100, 555)
+    storage.remember_username(-100, 555, "vasya")
+    assert storage.get_or_create_user(-100, 555).username == "vasya"
+    storage.clear_username(-100, 555)
+    assert storage.get_or_create_user(-100, 555).username is None

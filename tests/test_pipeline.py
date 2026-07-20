@@ -306,7 +306,7 @@ async def test_periodic_reconcile_finishes_hung_intent(storage, chat):
     # полный отчёт с кнопкой разбана, снятие намерения.
     gw = FakeGateway()
     pipe = make(storage, gw)
-    storage.record_ban_intent(-100, 555, layer="llm", reason="казино", message_id=9)
+    storage.record_ban_intent(-100, 555, layer="llm", reason="казино", message_id=9, ts=0)
 
     calls = {"n": 0}
 
@@ -336,7 +336,7 @@ async def test_periodic_reconcile_survives_reconcile_error(storage, chat):
 
     gw = BoomOnceGateway()
     pipe = make(storage, gw)
-    storage.record_ban_intent(-100, 555, layer="cas", reason="x", message_id=1)
+    storage.record_ban_intent(-100, 555, layer="cas", reason="x", message_id=1, ts=0)
 
     calls = {"n": 0}
 
@@ -491,3 +491,147 @@ async def test_llm_no_topic_signal_when_absent(storage, chat):
     gw = FakeGateway()
     await make(storage, gw, llm=llm).handle(msg(), is_privileged=False)
     assert seen["signals"].topic_name is None
+
+
+# --- этап-2: надежность (R1-R4) ---------------------------------------------
+
+
+class ApproveDuringBanGateway(FakeGateway):
+    """Во время сетевого ban_member админ жмет approve - гонка B2."""
+
+    def __init__(self, storage):
+        super().__init__()
+        self._storage = storage
+
+    async def ban_member(self, chat_id, user_id):
+        self._storage.approve_user(chat_id, user_id)  # админ успел в окно гонки
+        return await super().ban_member(chat_id, user_id)
+
+
+async def test_ghost_ban_compensated_by_unban(storage, chat):
+    # R1 (B2): mark_banned провалился (approve в гонке) - Telegram-бан уже
+    # случился. Компенсация: unban + нотис, статус approved уважен.
+    gw = ApproveDuringBanGateway(storage)
+    await make(storage, gw, llm=spam()).handle(msg(), is_privileged=False)
+    assert gw.banned == [(-100, 555)]
+    assert gw.unbanned == [(-100, 555)]  # компенсирующий разбан
+    assert storage.get_or_create_user(-100, 555).status == UserStatus.APPROVED
+    assert storage.list_ban_intents() == []
+    assert any("одобрил" in n["text"] for n in gw.notices + gw.topic_messages)
+
+
+async def test_runtime_reconcile_skips_fresh_intents(storage, chat):
+    # R2: свежий intent - вероятно in-flight enforce; runtime-проход не трогает.
+    gw = FakeGateway()
+    pipe = make(storage, gw, clock=lambda: 1000.0)
+    storage.record_ban_intent(-100, 555, layer="llm", reason="x", message_id=1, ts=990.0)
+    await pipe.reconcile_pending_bans(min_age_s=120)
+    assert gw.banned == []
+    assert len(storage.list_ban_intents()) == 1  # оставлен на потом
+
+
+async def test_runtime_reconcile_processes_old_intents(storage, chat):
+    gw = FakeGateway()
+    pipe = make(storage, gw, clock=lambda: 1000.0)
+    storage.record_ban_intent(-100, 555, layer="llm", reason="x", message_id=1, ts=800.0)
+    await pipe.reconcile_pending_bans(min_age_s=120)
+    assert gw.banned == [(-100, 555)]
+    assert storage.list_ban_intents() == []
+
+
+async def test_reconcile_skips_telegram_ban_when_already_kicked(storage, chat):
+    # R3 (B6a): юзер уже kicked в Telegram - re-ban не зовем, только финализация.
+    gw = FakeGateway()
+    gw.member_status = {(-100, 555): "kicked"}
+    pipe = make(storage, gw)
+    storage.record_ban_intent(-100, 555, layer="cas", reason="x", message_id=1, ts=0)
+    await pipe.reconcile_pending_bans()
+    assert gw.banned == []  # повторного бана нет
+    assert storage.get_or_create_user(-100, 555).status == UserStatus.BANNED
+    assert storage.list_ban_intents() == []
+    assert len(gw.reports) == 1  # отчет с кнопкой разбана дошел
+
+
+async def test_reconcile_keeps_intent_until_report_delivered(storage, chat):
+    # R4: intent снимается только после успешной доставки отчета.
+    gw = FakeGateway(topic_ok=False)
+    pipe = make(storage, gw)
+    storage.record_ban_intent(-100, 555, layer="llm", reason="x", message_id=1, ts=0)
+    await pipe.reconcile_pending_bans()
+    assert storage.get_or_create_user(-100, 555).status == UserStatus.BANNED
+    assert len(storage.list_ban_intents()) == 1  # отчет не дошел - intent жив
+    gw.topic_ok = True
+    await pipe.reconcile_pending_bans()
+    assert storage.list_ban_intents() == []
+    # бан-событие не задвоилось при повторном проходе
+    assert storage.stats(-100, now=10_000)["all"]["bans"] == 1
+
+
+async def test_enforce_keeps_intent_when_report_fails(storage, chat):
+    # R4 (enforce-путь): упавший отчет оставляет intent - reconcile дошлет.
+    gw = FakeGateway(topic_ok=False)
+    await make(storage, gw, llm=spam()).handle(msg(), is_privileged=False)
+    assert storage.get_or_create_user(-100, 555).status == UserStatus.BANNED
+    assert len(storage.list_ban_intents()) == 1
+
+
+# --- фиксы находок adversarial stage2 ---------------------------------------
+
+
+async def test_ghost_ban_compensation_failure_is_honest(storage, chat):
+    # R1-fix: упавший компенсирующий unban не врет "бан отменен" - честно просит
+    # разбанить вручную.
+    gw = ApproveDuringBanGateway(storage)
+    gw.unban_ok = False
+    await make(storage, gw, llm=spam()).handle(msg(), is_privileged=False)
+    texts = " ".join(n["text"] for n in gw.notices + gw.topic_messages)
+    assert "вручную" in texts
+    assert "отменён" not in texts and "отменен" not in texts
+
+
+class ApproveDuringReconcileBanGateway(FakeGateway):
+    """Админ жмет approve, пока reconcile ходит в сеть за ban_member."""
+
+    def __init__(self, storage):
+        super().__init__()
+        self._storage = storage
+
+    async def ban_member(self, chat_id, user_id):
+        self._storage.approve_user(chat_id, user_id)
+        return await super().ban_member(chat_id, user_id)
+
+
+async def test_reconcile_respects_concurrent_approve(storage, chat):
+    # R3/R4-fix: свежая перечитка статуса после сетевых await - конкурентный
+    # approve не затирается, re-ban компенсируется.
+    gw = ApproveDuringReconcileBanGateway(storage)
+    pipe = make(storage, gw)
+    storage.record_ban_intent(-100, 555, layer="llm", reason="x", message_id=1, ts=0)
+    await pipe.reconcile_pending_bans()
+    assert storage.get_or_create_user(-100, 555).status == UserStatus.APPROVED
+    assert gw.unbanned == [(-100, 555)]  # компенсация re-ban
+    assert storage.list_ban_intents() == []
+
+
+async def test_report_retry_gives_up_after_ttl(storage, chat):
+    # R4-fix: недоставляемый отчет (топик умер) не делает intent бессмертным -
+    # после TTL ретраи отчета прекращаются, intent снимается с громким логом.
+    gw = FakeGateway(topic_ok=False)
+    pipe = make(storage, gw, clock=lambda: 1_000_000.0)
+    storage.record_ban_intent(-100, 555, layer="llm", reason="x", message_id=1, ts=0)
+    await pipe.reconcile_pending_bans()
+    # бан финализирован, но отчет не доставлен и TTL истек - intent снят
+    assert storage.get_or_create_user(-100, 555).status == UserStatus.BANNED
+    assert storage.list_ban_intents() == []
+
+
+async def test_reconcile_skips_inflight_enforce(storage, chat):
+    # R2-fix: intent, который прямо сейчас ведет живой _enforce_ban, reconcile
+    # не трогает независимо от возраста (in-flight guard в одном event loop).
+    gw = FakeGateway()
+    pipe = make(storage, gw)
+    storage.record_ban_intent(-100, 555, layer="llm", reason="x", message_id=1, ts=0)
+    pipe._inflight.add((-100, 555))
+    await pipe.reconcile_pending_bans()
+    assert gw.banned == []
+    assert len(storage.list_ban_intents()) == 1

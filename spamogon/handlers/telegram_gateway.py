@@ -125,14 +125,22 @@ class AiogramGateway:
             )
         )
 
+    async def get_member_status(self, chat_id: int, user_id: int) -> str | None:
+        """Native-статус участника; None при ошибке (fail-open для вызывающего)."""
+        try:
+            member = await self._bot.get_chat_member(chat_id, user_id)
+        except TelegramAPIError:
+            return None
+        return member.status
+
     async def send_report(
         self, topic_id: int, text: str, unban_target: tuple[int, int] | None = None
-    ) -> None:
+    ) -> bool:
         buttons = None
         if unban_target is not None:
             cid, uid = unban_target
             buttons = [("Разбанить", reports.unban_cb(cid, uid))]
-        await self.send_topic_message(topic_id, text, buttons)
+        return await self.send_topic_message(topic_id, text, buttons)
 
     async def send_notice(self, topic_id: int, text: str) -> None:
         await self.send_topic_message(topic_id, text)

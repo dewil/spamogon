@@ -18,6 +18,8 @@ class FakeGateway:
         self.ban_outcome = ban_outcome
         self.mute_ok = True
         self.unmute_ok = True
+        # R3: native-статус участника (chat_id, user_id) -> str; дефолт "member".
+        self.member_status: dict[tuple[int, int], str] = {}
         self.deleted: list[tuple[int, int]] = []
         self.banned: list[tuple[int, int]] = []
         self.unbanned: list[tuple[int, int]] = []
@@ -52,8 +54,12 @@ class FakeGateway:
         self.unmuted.append((chat_id, user_id))
         return self.unmute_ok
 
+    async def get_member_status(self, chat_id, user_id):
+        return self.member_status.get((chat_id, user_id), "member")
+
     async def send_report(self, topic_id, text, unban_target=None):
         self.reports.append({"topic_id": topic_id, "text": text, "unban_target": unban_target})
+        return self.topic_ok
 
     async def send_notice(self, topic_id, text):
         self.notices.append({"topic_id": topic_id, "text": text})

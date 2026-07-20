@@ -24,6 +24,8 @@ log = logging.getLogger(__name__)
 
 LLM_NOTICE_THROTTLE_S = 300  # не чаще раза в 5 минут на чат (FR-005)
 RECONCILE_INTERVAL_S = 60  # период фонового добивания незавершённых банов (B-004/B-006b)
+RECONCILE_GRACE_S = 120  # R2: runtime-reconcile не трогает intent моложе grace (in-flight enforce)
+INTENT_REPORT_TTL_S = 86400  # R4: сколько дожимать доставку отчёта, прежде чем сдаться
 VETERAN_ALERT_THROTTLE_S = 600  # hard-алерт на (чат, юзер) не чаще раза в 10 минут
 
 CasCheck = Callable[[int], Awaitable[bool]]
@@ -49,6 +51,9 @@ class Pipeline:
         self._clock = clock
         self._last_llm_notice: dict[int, float] = {}
         self._last_veteran_alert: dict[tuple[int, int], float] = {}
+        # R2: ключи (chat_id, user_id) с живым _enforce_ban - reconcile их не
+        # трогает независимо от возраста intent (один event loop, гонок нет).
+        self._inflight: set[tuple[int, int]] = set()
 
     async def handle(
         self, msg: IncomingMessage, *, is_privileged: bool, count_clean: bool = True
@@ -173,6 +178,14 @@ class Pipeline:
             msg.chat_id, msg.user_id, decision.layer, decision.reason, msg.message_id
         ):
             return
+        key = (msg.chat_id, msg.user_id)
+        self._inflight.add(key)
+        try:
+            await self._enforce_ban_claimed(msg, topic_id, decision)
+        finally:
+            self._inflight.discard(key)
+
+    async def _enforce_ban_claimed(self, msg, topic_id, decision) -> None:
         await self._gw.delete_message(msg.chat_id, msg.message_id)
         # ЭТАП-2: admin-race ghost ban, см. docs/dev/todo-mvp-fixes-r4.md (B2/B6a).
         # Если админ approve/unban ровно в миллисекундной гонке с этим сетевым
@@ -195,22 +208,52 @@ class Pipeline:
         # только если статус ещё не approved админским действием; иначе уважаем
         # решение админа и не затираем approved.
         if not self._storage.mark_banned(msg.chat_id, msg.user_id):
+            # R1 (B2): Telegram-бан УЖЕ случился, а решение админа - approved.
+            # Компенсируем: снимаем Telegram-бан, честный нотис. Ghost-ban закрыт.
             self._storage.clear_ban_intent(msg.chat_id, msg.user_id)
+            await self._compensate_unban(msg.chat_id, msg.user_id, topic_id)
             return
         self._storage.log_event(msg.chat_id, msg.user_id, kind="ban", layer=decision.layer)
-        # Бан финализирован в БД - намерение можно снять; отчёт best-effort.
-        self._storage.clear_ban_intent(msg.chat_id, msg.user_id)
+        # R4: intent снимаем только после доставленного отчёта - иначе кнопка
+        # разбана потеряна; недоставленный отчёт дошлёт runtime-reconcile.
         text = reports.ban_report(msg, decision.layer, decision.reason, watch=False)
-        await self._gw.send_report(topic_id, text, unban_target=(msg.chat_id, msg.user_id))
+        sent = await self._gw.send_report(topic_id, text, unban_target=(msg.chat_id, msg.user_id))
+        if sent:
+            self._storage.clear_ban_intent(msg.chat_id, msg.user_id)
 
-    async def reconcile_pending_bans(self) -> None:
-        """Добить незавершённые баны после рестарта (B-006).
+    async def _compensate_unban(self, chat_id: int, user_id: int, topic_id: int) -> None:
+        """Снять Telegram-бан после конкурентного approve админа (R1).
 
-        Для каждого сохранённого намерения повторяем Telegram-бан (идемпотентно)
-        и финализируем статус/лог/отчёт, затем снимаем намерение. Так теневой бан
-        (Telegram забанил, БД - нет) устраняется при следующем старте.
+        codex: упавший компенсирующий unban не должен врать "бан отменён" -
+        честно просим разбанить вручную (/unban доступен).
         """
-        for intent in self._storage.list_ban_intents():
+        ok = await self._gw.unban_member(chat_id, user_id)
+        if ok:
+            await self._gw.send_notice(
+                topic_id,
+                f"Бан id={user_id} снят: админ одобрил пользователя во время бана.",
+            )
+        else:
+            await self._gw.send_notice(
+                topic_id,
+                f"Админ одобрил id={user_id}, но снять Telegram-бан не удалось - "
+                f"разбаньте вручную: /unban {user_id}.",
+            )
+
+    async def reconcile_pending_bans(self, *, min_age_s: float = 0) -> None:
+        """Добить незавершённые баны (B-006): бан -> статус/лог -> отчёт -> снятие.
+
+        min_age_s (R2) - grace-окно: runtime-проход берёт только intent старше
+        порога, чтобы не воевать с in-flight `_enforce_ban` (двойной бан/отчёт).
+        Стартовый reconcile (до polling) зовётся без grace - живых enforce нет.
+        """
+        older_than = self._clock() - min_age_s if min_age_s > 0 else None
+        for intent in self._storage.list_ban_intents(older_than_ts=older_than):
+            key = (intent.chat_id, intent.user_id)
+            if key in self._inflight:
+                # R2: живой _enforce_ban сам доведёт этот intent - не воюем
+                # (429-ретраи могут держать enforce дольше grace-окна).
+                continue
             chat = self._storage.get_chat(intent.chat_id)
             if chat is None:
                 self._storage.clear_ban_intent(intent.chat_id, intent.user_id)
@@ -222,32 +265,60 @@ class Pipeline:
             if user.status == UserStatus.APPROVED:
                 self._storage.clear_ban_intent(intent.chat_id, intent.user_id)
                 continue
-            # ЭТАП-2: admin-race ghost ban, см. docs/dev/todo-mvp-fixes-r4.md (B2/B6a).
-            # Проверка статуса выше не покрывает ручной Telegram-unban во время
-            # re-ban (native-unban не отражён в БД) - защита от этого требует
-            # сверки native-состояния и компенсации (transactional outbox, этап 2).
-            outcome = await self._gw.ban_member(intent.chat_id, intent.user_id)
-            if outcome == BanOutcome.FLOOD:
-                # B-004: flood - оставляем намерение, добьём на следующем проходе.
-                continue
-            if outcome == BanOutcome.FORBIDDEN:
+            # R3 (B6a): сверка native-статуса - уже kicked означает, что Telegram-
+            # бан состоялся (крах случился после ban_member): не баним повторно,
+            # только финализируем. Остаточный принятый кейс: native-unban при
+            # незавершённом intent неотличим от "бан не прошёл" (Bot API не даёт
+            # истории) - такой юзер будет добанен; восстановимо кнопкой разбана.
+            native = await self._gw.get_member_status(intent.chat_id, intent.user_id)
+            if native != "kicked":
+                outcome = await self._gw.ban_member(intent.chat_id, intent.user_id)
+                if outcome == BanOutcome.FLOOD:
+                    # B-004: flood - оставляем намерение, добьём на следующем проходе.
+                    continue
+                if outcome == BanOutcome.FORBIDDEN:
+                    self._storage.clear_ban_intent(intent.chat_id, intent.user_id)
+                    await self._gw.send_notice(
+                        chat.topic_id,
+                        f"После рестарта не удалось добить бан {intent.user_id}: нет прав.",
+                    )
+                    continue
+            # codex-HIGH: за время сетевых await админ мог approve - перечитываем
+            # статус и финализируем через mark_banned (approved не затирается);
+            # False -> возможный re-ban компенсируем разбаном (как R1).
+            fresh = self._storage.get_or_create_user(intent.chat_id, intent.user_id)
+            if fresh.status == UserStatus.APPROVED or (
+                fresh.status != UserStatus.BANNED
+                and not self._storage.mark_banned(intent.chat_id, intent.user_id)
+            ):
                 self._storage.clear_ban_intent(intent.chat_id, intent.user_id)
-                await self._gw.send_notice(
-                    chat.topic_id,
-                    f"После рестарта не удалось добить бан {intent.user_id}: нет прав.",
-                )
+                await self._compensate_unban(intent.chat_id, intent.user_id, chat.topic_id)
                 continue
-            self._storage.ban_user(intent.chat_id, intent.user_id)
-            self._storage.log_event(
-                intent.chat_id, intent.user_id, kind="ban", layer=intent.layer
-            )
-            self._storage.clear_ban_intent(intent.chat_id, intent.user_id)
-            # B-006b: полноценный отчёт с кнопкой разбана, а не голый notice -
-            # админ должен иметь ту же кнопку, что и в обычном пути бана.
+            if fresh.status != UserStatus.BANNED:
+                # mark_banned выше уже записал BANNED - логируем один раз.
+                self._storage.log_event(
+                    intent.chat_id, intent.user_id, kind="ban", layer=intent.layer
+                )
+            # R4-TTL (codex-HIGH): вечно недоставляемый отчёт (умер топик) не
+            # должен делать intent бессмертным - бан уже enforced, после TTL
+            # сдаёмся на отчёте с громким логом и снимаем intent.
+            if self._clock() - intent.ts > INTENT_REPORT_TTL_S:
+                log.error(
+                    "Отчёт о бане не доставлен за TTL, сдаюсь (chat=%s, user=%s)",
+                    intent.chat_id, intent.user_id,
+                )
+                self._storage.clear_ban_intent(intent.chat_id, intent.user_id)
+                continue
+            # B-006b + R4: полноценный отчёт с кнопкой разбана; intent снимаем
+            # только после доставки - иначе кнопка потеряна (доставит след. проход).
+            # Принято (at-least-once): крах между доставкой и снятием intent даёт
+            # ДУБЛЬ отчёта после рестарта - лучше дубль, чем потерянная кнопка.
             text = reports.reconcile_ban_report(intent)
-            await self._gw.send_report(
+            sent = await self._gw.send_report(
                 chat.topic_id, text, unban_target=(intent.chat_id, intent.user_id)
             )
+            if sent:
+                self._storage.clear_ban_intent(intent.chat_id, intent.user_id)
 
     async def run_periodic_reconcile(
         self,
@@ -269,7 +340,7 @@ class Pipeline:
         while True:
             await sleep(interval_s)
             try:
-                await self.reconcile_pending_bans()
+                await self.reconcile_pending_bans(min_age_s=RECONCILE_GRACE_S)
             except asyncio.CancelledError:
                 raise
             except Exception:

@@ -215,3 +215,36 @@ async def test_report_in_unknown_chat_ignored(storage, gw):
         resolve_target_privileged=priv(False),
     )
     assert gw.topic_messages == [] and gw.deleted == []
+
+
+class FlakySendGateway(FakeGateway):
+    """Первый send_topic_message падает (False), второй проходит - R5."""
+
+    def __init__(self):
+        super().__init__()
+        self.fail_first = True
+
+    async def send_topic_message(self, topic_id, text, buttons=None):
+        await super().send_topic_message(topic_id, text, buttons)
+        if self.fail_first:
+            self.fail_first = False
+            return False
+        return True
+
+
+async def test_report_retries_failed_send_once(storage):
+    # R5 (C3×C7): gateway гасит ошибку в False - жалоба не должна тонуть молча.
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    gw = FlakySendGateway()
+    handler = ReportHandler(storage=storage, gateway=gw, clock=lambda: 1000.0)
+
+    async def not_priv():
+        return False
+
+    await handler.report(
+        IncomingMessage(chat_id=-100, user_id=9, message_id=5, text="спам"),
+        reporter_id=1, reporter_name="Вася", report_message_id=6,
+        resolve_target_privileged=not_priv,
+    )
+    # две попытки send (ретрай), жалоба в итоге доставлена
+    assert len(gw.topic_messages) == 2

@@ -128,6 +128,15 @@ async def process_message(
         # user-запись и дергать сетевой get_chat_member - ранний выход.
         return
     user = storage.get_or_create_user(message.chat.id, message.from_user.id)
+    # R6: username для резолва @name. Пишем ТОЛЬКО при изменении (codex: иначе
+    # write-транзакция SQLite на каждое сообщение), снос ника чистит маппинг
+    # (codex-HIGH: иначе /ban @name бил бы по прежнему владельцу).
+    uname = message.from_user.username
+    if uname != user.username:
+        if uname:
+            storage.remember_username(message.chat.id, message.from_user.id, uname)
+        else:
+            storage.clear_username(message.chat.id, message.from_user.id)
     if user.status.value == "approved":
         # Этап-2: старожил не выпадает из детекции навсегда - каждое его
         # сообщение идёт через дешёвый hard-фильтр (алерт с кнопками, не бан).
@@ -153,8 +162,17 @@ async def _is_privileged(bot: Bot, chat_id: int, user_id: int, config: Config) -
     return member.status in _PRIVILEGED_STATUSES
 
 
-def _resolve_target(message: Message, command: CommandObject | None) -> int | None:
-    """user_id цели по reply (форвард/автор) либо числовому аргументу команды."""
+def _resolve_target(
+    message: Message,
+    command: CommandObject | None,
+    storage: Storage | None = None,
+    chat_id: int | None = None,
+) -> int | None:
+    """user_id цели по reply (форвард/автор), числовому аргументу или @username.
+
+    R6: Bot API не резолвит @username -> id, но бот запоминает username из
+    сообщений (users.username); @name резолвится по БД защищаемого чата.
+    """
     reply = message.reply_to_message
     if reply is not None:
         origin = getattr(reply, "forward_origin", None)
@@ -172,6 +190,8 @@ def _resolve_target(message: Message, command: CommandObject | None) -> int | No
         arg = command.args.strip().split()[0]
         if arg.lstrip("-").isdigit():
             return int(arg)
+        if arg.startswith("@") and len(arg) > 1 and storage is not None and chat_id is not None:
+            return storage.lookup_username(chat_id, arg[1:])
     return None
 
 
@@ -421,7 +441,7 @@ def _register_admin(router: Router, storage: Storage, admin: Admin, gateway, con
         chat = chat_for_topic(message)
         if chat is None:
             return
-        target = _resolve_target(message, command)
+        target = _resolve_target(message, command, storage=storage, chat_id=chat.chat_id)
         if target is None:
             await gateway.send_topic_message(
                 chat.topic_id, "Укажите user_id или ответьте на форвард сообщения."
@@ -437,7 +457,7 @@ def _register_admin(router: Router, storage: Storage, admin: Admin, gateway, con
         chat = chat_for_topic(message)
         if chat is None:
             return
-        target = _resolve_target(message, command)
+        target = _resolve_target(message, command, storage=storage, chat_id=chat.chat_id)
         if target is None:
             await gateway.send_topic_message(
                 chat.topic_id, "Ответьте /spam на форвард пропущенного спама."
@@ -453,7 +473,7 @@ def _register_admin(router: Router, storage: Storage, admin: Admin, gateway, con
         chat = chat_for_topic(message)
         if chat is None:
             return
-        target = _resolve_target(message, command)
+        target = _resolve_target(message, command, storage=storage, chat_id=chat.chat_id)
         if target is None:
             await gateway.send_topic_message(chat.topic_id, "Использование: /unmute <user_id>")
             return
@@ -464,7 +484,7 @@ def _register_admin(router: Router, storage: Storage, admin: Admin, gateway, con
         chat = chat_for_topic(message)
         if chat is None:
             return
-        target = _resolve_target(message, command)
+        target = _resolve_target(message, command, storage=storage, chat_id=chat.chat_id)
         if target is None:
             await gateway.send_topic_message(chat.topic_id, "Использование: /unban <user_id>")
             return
@@ -475,7 +495,7 @@ def _register_admin(router: Router, storage: Storage, admin: Admin, gateway, con
         chat = chat_for_topic(message)
         if chat is None:
             return
-        target = _resolve_target(message, command)
+        target = _resolve_target(message, command, storage=storage, chat_id=chat.chat_id)
         if target is None:
             await gateway.send_topic_message(chat.topic_id, "Использование: /approve <user_id>")
             return

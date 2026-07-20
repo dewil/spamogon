@@ -41,9 +41,15 @@ class TelegramGateway(Protocol):
         """Снять мут (вернуть права по умолчанию); True при успехе."""
         ...
 
+    async def get_member_status(self, chat_id: int, user_id: int) -> str | None:
+        """Native-статус участника ("member"/"kicked"/...); None при ошибке."""
+        ...
+
     async def send_report(
         self, topic_id: int, text: str, unban_target: tuple[int, int] | None = None
-    ) -> None: ...
+    ) -> bool:
+        """Отчет в топик; True при успешной доставке (R4: durable-доставка)."""
+        ...
 
     async def send_notice(self, topic_id: int, text: str) -> None: ...
 
