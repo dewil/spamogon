@@ -95,14 +95,32 @@ async def test_addchat_idempotent_existing_chat_not_duplicated(storage, gw, admi
     assert storage.get_chat(-100).topic_id == 7
 
 
-async def test_chats_lists_modes(storage, gw, admin):
+async def test_chats_active_shows_action(storage, gw, admin):
+    # Боевой чат: действие (ban/mute) реально применяется - показываем его.
     storage.add_chat(-100, topic_id=7, title="Актив")
+    await admin.list_chats(reply_topic=GENERAL)
+    text = gw.topic_messages[-1]["text"]
+    assert "Актив" in text and "боевой" in text and "действие: ban" in text
+
+
+async def test_chats_active_mute_shows_mute(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Актив")
+    storage.set_action(-100, "mute")
+    await admin.list_chats(reply_topic=GENERAL)
+    text = gw.topic_messages[-1]["text"]
+    assert "действие: mute" in text
+
+
+async def test_chats_watch_does_not_show_active_action(storage, gw, admin):
+    # В watch-режиме action мёртв (pipeline банит/мутит только вне watch),
+    # поэтому "действие: ban" вводит в заблуждение - его тут быть не должно.
     storage.add_chat(-200, topic_id=8, title="Обкатка")
     storage.set_watch(-200, True)
     await admin.list_chats(reply_topic=GENERAL)
     text = gw.topic_messages[-1]["text"]
-    assert "Актив" in text and "active" in text
     assert "Обкатка" in text and "watch" in text
+    assert "только отчеты" in text
+    assert "действие:" not in text
 
 
 async def test_chats_empty(storage, gw, admin):

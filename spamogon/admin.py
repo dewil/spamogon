@@ -114,8 +114,13 @@ class Admin:
             return
         lines = ["Подключенные чаты:"]
         for c in chats:
-            mode = "watch" if c.watch else "active"
-            lines.append(f"• «{c.title}» (id={c.chat_id}) - {mode}, действие: {c.action}")
+            # В watch-режиме action не применяется (pipeline банит/мутит только
+            # вне watch), поэтому "действие" показываем лишь для боевых чатов -
+            # иначе "действие: ban" врёт, что в watch-чате банят.
+            if c.watch:
+                lines.append(f"• «{c.title}» (id={c.chat_id}) - watch (только отчеты, банов нет)")
+            else:
+                lines.append(f"• «{c.title}» (id={c.chat_id}) - боевой, действие: {c.action}")
         await self._gw.send_topic_message(reply_topic, "\n".join(lines))
 
     async def delchat(self, issuer_id: int, chat_id: int, reply_topic: int) -> None:
