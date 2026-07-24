@@ -50,6 +50,8 @@ class IncomingMessage:
     is_service: bool = False
     author_name: str = ""
     author_username: str | None = None
+    # FR-015: отправитель - аккаунт-бот (не копит авто-approve в pipeline).
+    is_bot: bool = False
     # Имя топика форум-чата, если сообщение в топике и имя известно из кэша.
     topic_name: str | None = None
 

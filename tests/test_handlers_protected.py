@@ -55,6 +55,7 @@ def _msg(**kw):
         forward_origin=None,
         forward_from=None,
         reply_to_message=None,
+        sender_chat=None,
     )
     for attr in ("photo", "video", "document", "animation", "sticker", "voice", "audio", "video_note"):
         base[attr] = None
@@ -271,3 +272,82 @@ async def test_username_removed_clears_mapping(storage):
     m2 = _msg(from_user=_user(username=None))
     await process_message(m2, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
     assert storage.lookup_username(-100, "vasya") is None
+
+
+# --- этап-3 FR-015: аккаунты-боты идут через лесенку --------------------------
+
+
+class AdminBot:
+    """get_chat_member -> administrator: бот-участник является админом чата."""
+
+    async def get_chat_member(self, chat_id, user_id):
+        return SimpleNamespace(status="administrator")
+
+
+async def test_bot_member_spam_is_banned(storage, chat):
+    # FR-015 (инцидент 2026-07-24): спам бота-участника детектится и банится.
+    gw = FakeGateway()
+    pipe = _pipe(storage, gw, spam("вербовка на обнал"))
+    m = _msg(from_user=_user(uid=900, name="SpamBot", username="xx_bot", is_bot=True), text="обнал 6000/день")
+    await process_message(m, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
+    assert gw.banned == [(-100, 900)]
+    assert gw.deleted == [(-100, 9)]
+
+
+async def test_bot_clean_messages_checked_but_never_auto_approved(storage, chat):
+    # FR-015: бот не копит авто-approve - каждое сообщение проверяется заново,
+    # но сами проверки видимы в событиях (урок инцидента - не слепые зоны).
+    gw = FakeGateway()
+    pipe = _pipe(storage, gw, ham())
+    m = _msg(from_user=_user(uid=900, username="util_bot", is_bot=True), text="отчет готов")
+    for _ in range(5):
+        await process_message(m, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
+    assert storage.stats(-100, now=1000)["all"]["checked"] == 5
+    user = storage.get_or_create_user(-100, 900)
+    assert user.msg_count == 0 and user.status == UserStatus.NEWCOMER
+
+
+async def test_bot_spam_in_watch_mode_only_reports(storage, chat):
+    # FR-015: watch-режим для ботов - только отчет, без действий.
+    storage.set_watch(-100, True)
+    gw = FakeGateway()
+    pipe = _pipe(storage, gw, spam())
+    m = _msg(from_user=_user(uid=900, username="xx_bot", is_bot=True), text="обнал")
+    await process_message(m, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
+    assert gw.banned == [] and gw.deleted == []
+    assert len(gw.reports) == 1
+
+
+async def test_sender_chat_post_still_skipped(storage, chat):
+    # Гвард FR-015: скип sender_chat проверяется ПЕРВЫМ - анонимный админ
+    # (@GroupAnonymousBot + sender_chat) не попадает под детекцию ботов.
+    gw = FakeGateway()
+    pipe = _pipe(storage, gw, spam())  # "злой" LLM не должен быть вызван
+    m = _msg(
+        from_user=_user(uid=1087968824, name="Group", username="GroupAnonymousBot", is_bot=True),
+        sender_chat=SimpleNamespace(id=-100, title="Чат"),
+        text="пост от имени группы",
+    )
+    await process_message(m, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
+    assert gw.banned == [] and gw.deleted == [] and gw.reports == []
+
+
+async def test_approved_bot_acts_as_whitelisted(storage, chat):
+    # Гвард FR-015: /approve <bot_id> = белый список; чистый approved-бот
+    # идет по veteran-пути без алертов и банов.
+    gw = FakeGateway()
+    pipe = _pipe(storage, gw, spam())
+    storage.get_or_create_user(-100, 900)
+    storage.approve_user(-100, 900)
+    m = _msg(from_user=_user(uid=900, username="util_bot", is_bot=True), text="важное объявление")
+    await process_message(m, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
+    assert gw.banned == [] and gw.topic_messages == []
+
+
+async def test_admin_bot_not_checked(storage, chat):
+    # Гвард FR-015: бот-админ чата привилегирован - лесенка пропускает.
+    gw = FakeGateway()
+    pipe = _pipe(storage, gw, spam())
+    m = _msg(from_user=_user(uid=901, username="mod_bot", is_bot=True), text="объявление")
+    await process_message(m, bot=AdminBot(), storage=storage, pipeline=pipe, config=CFG)
+    assert gw.banned == []

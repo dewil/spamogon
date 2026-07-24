@@ -90,6 +90,11 @@ class Pipeline:
             if not count_clean:
                 return
             self._storage.log_event(msg.chat_id, msg.user_id, kind="check")
+            if msg.is_bot:
+                # FR-015: боты не копят авто-approve - доверие не набирают
+                # (спам-бот умеет молчать до атаки), каждое сообщение
+                # неодобренного бота проверяется заново. Белый список - /approve.
+                return
             self._storage.count_clean_message(
                 msg.chat_id, msg.user_id, self._config.newcomer_threshold
             )

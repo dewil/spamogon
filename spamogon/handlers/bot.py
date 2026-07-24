@@ -59,6 +59,7 @@ def to_incoming(m: Message) -> IncomingMessage:
         is_service=is_service,
         author_name=u.full_name if u else "",
         author_username=u.username if u else None,
+        is_bot=bool(u.is_bot) if u else False,
     )
 
 
@@ -124,10 +125,11 @@ async def process_message(
     chat_registered = storage.get_chat(message.chat.id) is not None
     if chat_registered:
         _harvest_topic_name(message, storage)
-    if message.from_user is None or message.from_user.is_bot:
-        # A-002: sender_chat/анонимы и боты не проверяются. Диагностика (2026-07):
-        # в привязанном чате логируем скип, чтобы поймать вектор "спам от имени
-        # канала" (sender_chat) - user-бан его не стопит, нужен ban_chat_sender_chat.
+    # A-002: посты с sender_chat (анонимный админ, привязанный канал) и сообщения
+    # без from_user не проверяются. Этот скип - ПЕРВЫМ, до бот-ветки (FR-015):
+    # иначе снятие is_bot-скипа зацепило бы @GroupAnonymousBot. Диагностический
+    # лог остается - ловит появление sender_chat-вектора в привязанных чатах.
+    if message.sender_chat is not None or message.from_user is None:
         if chat_registered:
             sc = message.sender_chat
             log.info(
@@ -138,7 +140,10 @@ async def process_message(
                 getattr(sc, "id", None),
                 getattr(sc, "title", None),
             )
-        return  # sender_chat/анонимы (A-002) и боты не проверяются
+        return
+    # FR-015 (инцидент 2026-07-24): аккаунты-боты дальше НЕ скипаются - идут
+    # через штатную лесенку. Боты-админы отсекутся _is_privileged; авто-approve
+    # ботам не копится (pipeline); свои сообщения бот в апдейтах не получает.
     incoming = _incoming_with_topic(message, storage)
     if incoming.is_service:
         # codex: сервисные (created/edited/closed/...) не должны создавать
