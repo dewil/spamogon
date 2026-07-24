@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import dataclasses
+import logging
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandObject
@@ -24,6 +25,8 @@ from ..storage import Storage
 
 _MEDIA_ATTRS = ("photo", "video", "document", "animation", "sticker", "voice", "audio", "video_note")
 _PRIVILEGED_STATUSES = {"administrator", "creator"}
+
+log = logging.getLogger("spamogon.handlers")
 
 
 def to_incoming(m: Message) -> IncomingMessage:
@@ -118,9 +121,23 @@ async def process_message(
     """
     # Харвест имен топиков - только для привязанных чатов (codex: иначе таблица
     # копит имена из чатов, где бот сидит без /addchat).
-    if storage.get_chat(message.chat.id) is not None:
+    chat_registered = storage.get_chat(message.chat.id) is not None
+    if chat_registered:
         _harvest_topic_name(message, storage)
     if message.from_user is None or message.from_user.is_bot:
+        # A-002: sender_chat/анонимы и боты не проверяются. Диагностика (2026-07):
+        # в привязанном чате логируем скип, чтобы поймать вектор "спам от имени
+        # канала" (sender_chat) - user-бан его не стопит, нужен ban_chat_sender_chat.
+        if chat_registered:
+            sc = message.sender_chat
+            log.info(
+                "protected skip chat=%s from_user=%s is_bot=%s sender_chat=%s title=%r",
+                message.chat.id,
+                getattr(message.from_user, "id", None),
+                getattr(message.from_user, "is_bot", None),
+                getattr(sc, "id", None),
+                getattr(sc, "title", None),
+            )
         return  # sender_chat/анонимы (A-002) и боты не проверяются
     incoming = _incoming_with_topic(message, storage)
     if incoming.is_service:
