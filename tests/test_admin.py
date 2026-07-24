@@ -283,6 +283,34 @@ async def test_spam_bans_author_and_deletes_original(storage, gw, admin):
     assert "спам" in gw.topic_messages[-1]["text"].lower()
 
 
+# --- этап-3 FR-017: прежний статус цели в отчете ручного бана -----------------
+
+
+async def test_manual_ban_reports_member_status(storage, gw, admin):
+    # FR-017: обычный кейс - цель была участником, строка статуса в отчете.
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    await admin.ban(chat_id=-100, user_id=555, admin_name="Петя")
+    assert "до бана: участник" in gw.topic_messages[-1]["text"].lower()
+
+
+async def test_manual_ban_warns_already_banned(storage, gw, admin):
+    # FR-017 (инцидент 2026-07-24): повторный бан - явный сигнал, что первый
+    # сработал, а оставшиеся сообщения - хвост burst'а, не новый поток.
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    gw.member_status[(-100, 555)] = "kicked"
+    await admin.ban(chat_id=-100, user_id=555, admin_name="Петя")
+    assert "уже был забанен" in gw.topic_messages[-1]["text"].lower()
+
+
+async def test_manual_ban_warns_not_member(storage, gw, admin):
+    # FR-017: бан id, которого нет в чате, - предупреждение "не ту сущность?".
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    gw.member_status[(-100, 555)] = "left"
+    await admin.ban(chat_id=-100, user_id=555, admin_name="Петя")
+    t = gw.topic_messages[-1]["text"].lower()
+    assert "не был участником" in t and "другого аккаунта" in t
+
+
 async def test_unban_command_unbans_and_approves(storage, gw, admin):
     storage.add_chat(-100, topic_id=7, title="Чат")
     storage.ban_user(-100, 555)

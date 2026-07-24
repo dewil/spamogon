@@ -240,11 +240,29 @@ class Admin:
 
     # --- US-008: ручная модерация ----------------------------------------
 
+    @staticmethod
+    def _prior_status_line(status: str | None) -> str | None:
+        """FR-017: строка о статусе цели ДО бана - обратная связь модерации.
+
+        Инцидент 2026-07-24: 6 слепых банов за 20с; "уже был забанен" на
+        втором сразу показал бы, что первый сработал, а оставшиеся
+        сообщения - хвост burst'а, не новый поток.
+        """
+        if status is None:
+            return None
+        if status == "kicked":
+            return "⚠️ До бана: уже был забанен - предыдущий бан сработал."
+        if status == "left":
+            return "⚠️ До бана: не был участником чата - возможно, спам идет с другого аккаунта."
+        return "До бана: участник."
+
     async def _do_manual_ban(
         self, chat_id: int, user_id: int, topic_id: int, note: str, message_id: int | None
     ) -> None:
         if message_id:
             await self._gw.delete_message(chat_id, message_id)
+        # FR-017: статус берем ДО ban_member (после - всегда kicked).
+        prior = await self._gw.get_member_status(chat_id, user_id)
         outcome = await self._gw.ban_member(chat_id, user_id)
         if outcome != BanOutcome.OK:
             reason = (
@@ -258,6 +276,9 @@ class Admin:
             return
         self._storage.ban_user(chat_id, user_id)
         self._storage.log_event(chat_id, user_id, kind="ban", layer="manual")
+        status_line = self._prior_status_line(prior)
+        if status_line:
+            note = f"{note}\n{status_line}"
         await self._gw.send_topic_message(
             topic_id, note, buttons=[("Разбанить", reports.unban_cb(chat_id, user_id))]
         )
