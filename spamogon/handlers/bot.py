@@ -144,6 +144,14 @@ async def process_message(
     # FR-015 (инцидент 2026-07-24): аккаунты-боты дальше НЕ скипаются - идут
     # через штатную лесенку. Боты-админы отсекутся _is_privileged; авто-approve
     # ботам не копится (pipeline); свои сообщения бот в апдейтах не получает.
+    # FR-016: бот, добавленный непривилегированным участником, - алерт в топик.
+    added_bots = [u for u in (message.new_chat_members or []) if getattr(u, "is_bot", False)]
+    if chat_registered and added_bots:
+        if not await _is_privileged(bot, message.chat.id, message.from_user.id, config):
+            await pipeline.alert_bot_added(
+                message.chat.id, message.from_user.full_name, message.from_user.id, added_bots
+            )
+        # дальше обычный путь: это сервисное сообщение, is_service отсечет ниже
     incoming = _incoming_with_topic(message, storage)
     if incoming.is_service:
         # codex: сервисные (created/edited/closed/...) не должны создавать

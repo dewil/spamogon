@@ -145,6 +145,24 @@ def unban_note(admin_name: str) -> str:
     return f"✅ Разбанил: {admin_name}"
 
 
+def bot_added_alert(adder_name: str, adder_id: int, bot_name: str, bot_username: str | None, bot_id: int) -> str:
+    """Алерт на добавление бота непривилегированным участником (FR-016).
+
+    Не действие, а сигнал: бот не входит в чат сам - его приводит аккаунт
+    (инцидент 2026-07-24: приведенный бот вывалил спам-burst). Кнопки
+    бан/игнор собираются в pipeline (rban/rign, как у /report).
+    """
+    handle = f"@{bot_username}" if bot_username else bot_name
+    lines = [
+        "🤖 В чат добавлен бот",
+        f"Бот: {handle} (id={bot_id})",
+        f"Добавил: {adder_name} (id={adder_id}) - не админ чата",
+        "Боты чаще всего приводятся для спама; если бот легитимный - Игнор "
+        "(и /approve, чтобы не проверялся).",
+    ]
+    return _clamp("\n".join(lines))
+
+
 # --- callback_data ---------------------------------------------------------
 
 

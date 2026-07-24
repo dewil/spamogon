@@ -351,3 +351,50 @@ async def test_admin_bot_not_checked(storage, chat):
     m = _msg(from_user=_user(uid=901, username="mod_bot", is_bot=True), text="объявление")
     await process_message(m, bot=AdminBot(), storage=storage, pipeline=pipe, config=CFG)
     assert gw.banned == []
+
+
+# --- этап-3 FR-016: алерт на добавление бота ----------------------------------
+
+
+async def test_bot_added_by_member_alerts_topic(storage, chat):
+    # FR-016: бот, добавленный непривилегированным участником, - алерт с кнопками.
+    gw = FakeGateway()
+    pipe = _pipe(storage, gw, ham())
+    m = _msg(text=None, new_chat_members=[_user(uid=900, name="XBot", username="x_bot", is_bot=True)])
+    await process_message(m, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
+    assert len(gw.topic_messages) == 1
+    alert = gw.topic_messages[0]
+    assert "x_bot" in alert["text"] and "Вася" in alert["text"]  # кто и кого
+    labels = [b[0] for b in alert["buttons"]]
+    cbs = [b[1] for b in alert["buttons"]]
+    assert "Забанить бота" in labels
+    assert f"rban:-100:900" in cbs and f"rign:-100:900" in cbs
+    # сервисное сообщение не идет в лесенку и не создает user-запись
+    assert gw.banned == [] and storage.get_or_create_user(-100, 900).msg_count == 0
+
+
+async def test_bot_added_by_admin_no_alert(storage, chat):
+    # FR-016: привилегированный добавивший (админ/владелец) - без алерта.
+    gw = FakeGateway()
+    pipe = _pipe(storage, gw, ham())
+    m = _msg(text=None, new_chat_members=[_user(uid=900, username="x_bot", is_bot=True)])
+    await process_message(m, bot=AdminBot(), storage=storage, pipeline=pipe, config=CFG)
+    assert gw.topic_messages == []
+
+
+async def test_human_added_no_alert(storage, chat):
+    # FR-016: добавление человека - не событие (алерт только про ботов).
+    gw = FakeGateway()
+    pipe = _pipe(storage, gw, ham())
+    m = _msg(text=None, new_chat_members=[_user(uid=902, username="dude", is_bot=False)])
+    await process_message(m, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
+    assert gw.topic_messages == []
+
+
+async def test_bot_added_in_unregistered_chat_no_alert(storage):
+    # FR-016: чат без /addchat - бот молчит (некуда и незачем алертить).
+    gw = FakeGateway()
+    pipe = _pipe(storage, gw, ham())
+    m = _msg(text=None, new_chat_members=[_user(uid=900, username="x_bot", is_bot=True)])
+    await process_message(m, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
+    assert gw.topic_messages == []
