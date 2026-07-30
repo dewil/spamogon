@@ -34,4 +34,5 @@ def extract_signals(msg: IncomingMessage, stopwords: list[str]) -> Signals:
         media_only=msg.has_media and not text.strip(),
         forwarded_from_channel=msg.is_forward_from_channel,
         topic_name=msg.topic_name,
+        author_name=msg.author_name or None,
     )

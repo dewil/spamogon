@@ -164,3 +164,16 @@ async def test_classify_sends_signals_and_prompt_in_request():
     assert "тематика: крипта" in dump  # per-chat промпт
     assert "казино" in dump  # сигнал стоп-слова
     assert captured["auth"] == "Bearer secret"
+
+
+def test_author_name_passed_to_llm_as_data():
+    # FR-019: имя автора - недоверенные ДАННЫЕ (как имя топика): едет в
+    # user-часть запроса, а не в системный промпт.
+    from spamogon.detection.llm import _build_messages
+    from spamogon.models import Signals
+
+    messages = _build_messages("привет", Signals(author_name="казино тут"), "")
+    system = messages[0]["content"]
+    user = messages[1]["content"]
+    assert "казино тут" in user
+    assert "казино тут" not in system

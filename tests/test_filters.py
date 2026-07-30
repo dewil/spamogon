@@ -45,3 +45,10 @@ def test_media_only_flag():
 def test_forward_flag_passthrough():
     s = extract_signals(msg(text="реклама", is_forward_from_channel=True), [])
     assert s.forwarded_from_channel is True
+
+
+def test_author_name_goes_into_signals():
+    # FR-019: спам-питч бывает прямо в имени профиля (инцидент 2026-07-24:
+    # display name бота = рекламный текст), поэтому имя едет в сигналы LLM.
+    s = extract_signals(msg(text="привет", author_name="小额洗米有收款码就可以做"), [])
+    assert s.author_name == "小额洗米有收款码就可以做"

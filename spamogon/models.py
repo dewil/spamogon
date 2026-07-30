@@ -88,3 +88,6 @@ class Signals:
     forwarded_from_channel: bool = False
     # Имя топика форум-чата (недоверенные ДАННЫЕ для LLM, не инструкции).
     topic_name: str | None = None
+    # FR-019: имя профиля автора - тоже недоверенные ДАННЫЕ. Спам-питч часто
+    # написан прямо в display name (инцидент 2026-07-24).
+    author_name: str | None = None
