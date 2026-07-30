@@ -151,20 +151,31 @@ def unban_note(admin_name: str) -> str:
     return f"✅ Разбанил: {admin_name}"
 
 
-def bot_added_alert(adder_name: str, adder_id: int, bot_name: str, bot_username: str | None, bot_id: int) -> str:
-    """Алерт на добавление бота непривилегированным участником (FR-016).
+def bot_added_alert(
+    adder_name: str,
+    adder_id: int,
+    bot_name: str,
+    bot_username: str | None,
+    bot_id: int,
+    *,
+    adder_is_admin: bool = False,
+) -> str:
+    """Алерт на любого вошедшего в чат бота (FR-016).
 
     Не действие, а сигнал: бот не входит в чат сам - его приводит аккаунт
-    (инцидент 2026-07-24: приведенный бот вывалил спам-burst). Кнопки
-    бан/игнор собираются в pipeline (rban/rign, как у /report).
+    (инцидент 2026-07-24: приведенный бот вывалил спам-burst). Бот видит
+    переписку чата, поэтому уведомляем и о добавленном админом - роль
+    добавившего лишь помечается в тексте. Кнопки бан/игнор собираются в
+    pipeline (rban/rign, как у /report).
     """
     handle = f"@{bot_username}" if bot_username else bot_name
+    role = "админ чата" if adder_is_admin else "не админ чата"
     lines = [
         "🤖 В чат добавлен бот",
         f"Бот: {handle} (id={bot_id})",
-        f"Добавил: {adder_name} (id={adder_id}) - не админ чата",
-        "Боты чаще всего приводятся для спама; если бот легитимный - Игнор "
-        "(и /approve, чтобы не проверялся).",
+        f"Добавил: {adder_name} (id={adder_id}) - {role}",
+        "Бот получает доступ к переписке чата. Легитимный - Игнор "
+        "(и /approve, чтобы не проверялся); иначе - Забанить бота.",
     ]
     return _clamp("\n".join(lines))
 

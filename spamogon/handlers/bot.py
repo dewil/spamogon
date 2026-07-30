@@ -147,10 +147,18 @@ async def process_message(
     # FR-016: бот, добавленный непривилегированным участником, - алерт в топик.
     added_bots = [u for u in (message.new_chat_members or []) if getattr(u, "is_bot", False)]
     if chat_registered and added_bots:
-        if not await _is_privileged(bot, message.chat.id, message.from_user.id, config):
-            await pipeline.alert_bot_added(
-                message.chat.id, message.from_user.full_name, message.from_user.id, added_bots
-            )
+        # Уведомляем о ЛЮБОМ вошедшем боте, включая добавленного админом
+        # (решение dwl 2026-07-30): бот видит переписку чата, и админ,
+        # добавляя его, мог не подумать о доступе к диалогам. Роль
+        # добавившего едет в текст как сигнал, а не как гейт.
+        adder_is_admin = await _is_privileged(bot, message.chat.id, message.from_user.id, config)
+        await pipeline.alert_bot_added(
+            message.chat.id,
+            message.from_user.full_name,
+            message.from_user.id,
+            added_bots,
+            adder_is_admin=adder_is_admin,
+        )
         # дальше обычный путь: это сервисное сообщение, is_service отсечет ниже
     incoming = _incoming_with_topic(message, storage)
     if is_edit:

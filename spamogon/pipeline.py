@@ -171,12 +171,17 @@ class Pipeline:
             # Событие пишем только по факту доставленного алерта.
             self._storage.log_event(msg.chat_id, msg.user_id, kind="hard_alert", layer="hard")
 
-    async def alert_bot_added(self, chat_id: int, adder_name: str, adder_id: int, bots) -> None:
-        """FR-016: алерт на добавление бота непривилегированным участником.
+    async def alert_bot_added(
+        self, chat_id: int, adder_name: str, adder_id: int, bots, *, adder_is_admin: bool = False
+    ) -> None:
+        """FR-016: алерт на ЛЮБОГО вошедшего в чат бота.
 
         Момент добавления - самая ранняя точка детекта бот-спама (инцидент
-        2026-07-24), а добавивший - кандидат на ручной бан. Только алерт с
-        кнопками, не авто-действие: легитимный utility-бот - валидный кейс.
+        2026-07-24), а добавивший - кандидат на ручной бан. Уведомляем и когда
+        добавил админ (решение dwl 2026-07-30): бот получает доступ к переписке
+        чата, поэтому его появление - событие безопасности само по себе, роль
+        добавившего идет в текст сигналом. Только алерт с кнопками, не
+        авто-действие: легитимный utility-бот - валидный кейс.
         """
         chat = self._storage.get_chat(chat_id)
         if chat is None:
@@ -184,7 +189,12 @@ class Pipeline:
         for b in bots:
             self._storage.log_event(chat_id, b.id, kind="bot_added")
             text = reports.bot_added_alert(
-                adder_name, adder_id, getattr(b, "full_name", "") or "", b.username, b.id
+                adder_name,
+                adder_id,
+                getattr(b, "full_name", "") or "",
+                b.username,
+                b.id,
+                adder_is_admin=adder_is_admin,
             )
             buttons = [
                 ("Забанить бота", reports.report_ban_cb(chat_id, b.id)),

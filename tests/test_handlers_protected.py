@@ -365,6 +365,7 @@ async def test_bot_added_by_member_alerts_topic(storage, chat):
     assert len(gw.topic_messages) == 1
     alert = gw.topic_messages[0]
     assert "x_bot" in alert["text"] and "Вася" in alert["text"]  # кто и кого
+    assert "не админ" in alert["text"]  # роль добавившего - часть сигнала
     labels = [b[0] for b in alert["buttons"]]
     cbs = [b[1] for b in alert["buttons"]]
     assert "Забанить бота" in labels
@@ -373,13 +374,32 @@ async def test_bot_added_by_member_alerts_topic(storage, chat):
     assert gw.banned == [] and storage.get_or_create_user(-100, 900).msg_count == 0
 
 
-async def test_bot_added_by_admin_no_alert(storage, chat):
-    # FR-016: привилегированный добавивший (админ/владелец) - без алерта.
+async def test_bot_added_by_admin_also_alerts(storage, chat):
+    # FR-016 (решение dwl 2026-07-30): уведомлять о ЛЮБОМ вошедшем боте, даже
+    # добавленном админом - бот может читать диалоги, админ мог не подумать.
     gw = FakeGateway()
     pipe = _pipe(storage, gw, ham())
     m = _msg(text=None, new_chat_members=[_user(uid=900, username="x_bot", is_bot=True)])
     await process_message(m, bot=AdminBot(), storage=storage, pipeline=pipe, config=CFG)
-    assert gw.topic_messages == []
+    assert len(gw.topic_messages) == 1
+    text = gw.topic_messages[0]["text"]
+    assert "x_bot" in text
+    # роль добавившего различима: тут админ, а не "не админ"
+    assert "админ" in text and "не админ" not in text
+
+
+async def test_several_bots_added_alert_each(storage, chat):
+    # FR-016: пачка ботов одним апдейтом - алерт на каждого, ни один не теряется.
+    gw = FakeGateway()
+    pipe = _pipe(storage, gw, ham())
+    m = _msg(text=None, new_chat_members=[
+        _user(uid=900, username="a_bot", is_bot=True),
+        _user(uid=901, username="b_bot", is_bot=True),
+    ])
+    await process_message(m, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
+    assert len(gw.topic_messages) == 2
+    joined = " ".join(t["text"] for t in gw.topic_messages)
+    assert "a_bot" in joined and "b_bot" in joined
 
 
 async def test_human_added_no_alert(storage, chat):
