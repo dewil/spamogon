@@ -398,3 +398,23 @@ async def test_bot_added_in_unregistered_chat_no_alert(storage):
     m = _msg(text=None, new_chat_members=[_user(uid=900, username="x_bot", is_bot=True)])
     await process_message(m, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
     assert gw.topic_messages == []
+
+
+async def test_edit_detect_report_marked_as_edit(storage, chat):
+    # Сквозной путь: правка сообщения новичка перепроверяется (A-003) и ее
+    # отчет помечен маркером - иначе два похожих отчета не различить.
+    storage.set_watch(-100, True)
+    gw = FakeGateway()
+    pipe = _pipe(storage, gw, spam("реклама услуг"))
+    m = _msg(text="уборка за 1000 в час")
+    await process_message(m, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG, is_edit=True)
+    assert len(gw.reports) == 1
+    assert "после правки" in gw.reports[0]["text"].lower()
+
+
+async def test_new_message_report_has_no_edit_marker(storage, chat):
+    storage.set_watch(-100, True)
+    gw = FakeGateway()
+    pipe = _pipe(storage, gw, spam("реклама услуг"))
+    await process_message(_msg(text="уборка за 1000"), bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
+    assert "после правки" not in gw.reports[0]["text"].lower()

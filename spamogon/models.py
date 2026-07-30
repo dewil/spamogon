@@ -52,6 +52,9 @@ class IncomingMessage:
     author_username: str | None = None
     # FR-015: отправитель - аккаунт-бот (не копит авто-approve в pipeline).
     is_bot: bool = False
+    # A-003: это перепроверка отредактированного сообщения - отчет помечается,
+    # иначе второй похожий отчет не отличить от нового сообщения.
+    is_edit: bool = False
     # Имя топика форум-чата, если сообщение в топике и имя известно из кэша.
     topic_name: str | None = None
 

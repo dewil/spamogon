@@ -103,3 +103,23 @@ def test_mute_cb_roundtrip():
 
 def test_unmute_cb_roundtrip():
     assert reports.parse_cb(reports.unmute_cb(-100, 555)) == ("unmute", -100, 555)
+
+
+# --- маркер "после правки" (edit перепроверяется, A-003) ---------------------
+
+
+def test_ban_report_marks_edited_message():
+    # UX: перепроверка отредактированного сообщения дает второй почти
+    # одинаковый отчет - без маркера его не отличить от нового сообщения.
+    text = reports.ban_report(m(is_edit=True), layer="llm", reason="реклама", watch=True)
+    assert "после правки" in text.lower()
+
+
+def test_ban_report_without_edit_has_no_marker():
+    text = reports.ban_report(m(), layer="llm", reason="реклама", watch=True)
+    assert "после правки" not in text.lower()
+
+
+def test_mute_report_marks_edited_message():
+    text = reports.mute_action_report(m(is_edit=True), layer="llm", reason="реклама")
+    assert "после правки" in text.lower()

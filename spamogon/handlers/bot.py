@@ -153,6 +153,10 @@ async def process_message(
             )
         # дальше обычный путь: это сервисное сообщение, is_service отсечет ниже
     incoming = _incoming_with_topic(message, storage)
+    if is_edit:
+        # A-003: пометка едет в отчет - иначе перепроверка правки выглядит
+        # вторым отчетом на "новое" сообщение (спутано в проде 2026-07-30).
+        incoming = dataclasses.replace(incoming, is_edit=True)
     if incoming.is_service:
         # codex: сервисные (created/edited/closed/...) не должны создавать
         # user-запись и дергать сетевой get_chat_member - ранний выход.

@@ -10,6 +10,10 @@ from .models import BanIntent, IncomingMessage
 
 _LAYER_LABEL = {"cas": "CAS", "llm": "LLM"}
 
+# A-003: правка сообщения новичка перепроверяется, поэтому на одно сообщение
+# приходит несколько похожих отчётов. Маркер отличает их от нового сообщения.
+_EDIT_NOTE = "✏️ после правки сообщения"
+
 # C-003: цитата обрезается, чтобы отчёт с заголовками влезал в лимит sendMessage
 # (4096). Оставляем запас под заголовки/кнопки.
 MAX_QUOTE_LEN = 3000
@@ -55,12 +59,13 @@ def ban_report(msg: IncomingMessage, layer: str, reason: str, watch: bool) -> st
         f"{head} [{label}]",
         f"Пользователь: {_identity(msg)}",
         f"Причина: {reason}",
+        _EDIT_NOTE if msg.is_edit else None,
         "Сообщение:",
         _quote(msg.text),
     ]
     if watch:
         lines.append("watch: действий не было")
-    return _clamp("\n".join(lines))
+    return _clamp("\n".join(x for x in lines if x))
 
 
 def reconcile_ban_report(intent: BanIntent) -> str:
@@ -119,10 +124,11 @@ def mute_action_report(msg: IncomingMessage, layer: str, reason: str) -> str:
         f"🔇 Мут [{label}]",
         f"Пользователь: {_identity(msg)}",
         f"Причина: {reason}",
+        _EDIT_NOTE if msg.is_edit else None,
         "Сообщение:",
         _quote(msg.text),
     ]
-    return _clamp("\n".join(lines))
+    return _clamp("\n".join(x for x in lines if x))
 
 
 def veteran_alert(msg: IncomingMessage, phrase: str) -> str:
