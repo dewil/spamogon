@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from .models import BanIntent, IncomingMessage
 
-_LAYER_LABEL = {"cas": "CAS", "llm": "LLM"}
+_LAYER_LABEL = {"cas": "CAS", "llm": "LLM", "flood": "ФЛУД"}
 
 # A-003: правка сообщения новичка перепроверяется, поэтому на одно сообщение
 # приходит несколько похожих отчётов. Маркер отличает их от нового сообщения.
@@ -141,6 +141,22 @@ def veteran_alert(msg: IncomingMessage, phrase: str) -> str:
         "⚠️ Hard-фильтр: подозрительное сообщение от approved-пользователя",
         f"Пользователь: {_identity(msg)}",
         f"Сработало: «{phrase}»",
+        "Сообщение:",
+        _quote(msg.text),
+    ]
+    return _clamp("\n".join(lines))
+
+
+def flood_alert(msg: IncomingMessage, reason: str) -> str:
+    """Алерт о флуде approved-пользователя (FR-018).
+
+    Для старожила флуд - не приговор, а сигнал: бывает угнанный аккаунт или
+    рейд, решает человек. Кнопки бан/мут/игнор собираются в pipeline.
+    """
+    lines = [
+        "⚠️ Флуд от approved-пользователя",
+        f"Пользователь: {_identity(msg)}",
+        f"Сработало: {reason}",
         "Сообщение:",
         _quote(msg.text),
     ]

@@ -733,3 +733,110 @@ async def test_cas_spammer_in_mute_mode_gets_muted(storage, chat):
     gw = FakeGateway()
     await make(storage, gw, cas=cas_result(True)).handle(msg(), is_privileged=False)
     assert gw.muted == [(-100, 555)] and gw.banned == []
+
+
+# --- FR-018: анти-флуд ------------------------------------------------------
+
+
+class Clock:
+    """Управляемое время: флуд-окна проверяются без sleep."""
+
+    def __init__(self, t=1000.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+async def test_flood_of_identical_messages_acts_without_llm(storage, chat):
+    # FR-018: burst копий ловится дешевым слоем ДО LLM (инцидент 2026-07-24).
+    gw = FakeGateway()
+    calls = []
+
+    async def llm(text, signals, system_prompt):
+        calls.append(text)
+        return LlmVerdict(False, "ham")  # даже "чистый" вердикт не должен спасти
+
+    clock = Clock()
+    pipe = make(storage, gw, llm=llm, clock=clock)
+    storage.set_action(-100, "mute")
+    for i in range(3):
+        clock.t = 1000 + i
+        await pipe.handle(msg(text="обнал 6000 в день, пиши в личку"), is_privileged=False)
+    assert gw.muted == [(-100, 555)]  # действие применено
+    assert gw.deleted  # спам-сообщение удалено
+    assert storage.stats(-100, now=1000)["all"]["checked"] >= 1
+    # LLM звался только на первых двух (третье решил флуд-слой)
+    assert len(calls) == 2
+
+
+async def test_flood_hit_reported_with_layer_flood(storage, chat):
+    gw = FakeGateway()
+    clock = Clock()
+    pipe = make(storage, gw, llm=ham(), clock=clock)
+    for i in range(3):
+        clock.t = 1000 + i
+        await pipe.handle(msg(text="одно и то же длинное рекламное сообщение"), is_privileged=False)
+    text = (gw.reports + gw.topic_messages)[-1]["text"].lower()
+    assert "флуд" in text
+
+
+async def test_flood_in_watch_mode_only_reports(storage, chat):
+    storage.set_watch(-100, True)
+    gw = FakeGateway()
+    clock = Clock()
+    pipe = make(storage, gw, llm=ham(), clock=clock)
+    for i in range(3):
+        clock.t = 1000 + i
+        await pipe.handle(msg(text="копия рекламного сообщения про уборку"), is_privileged=False)
+    assert gw.banned == [] and gw.muted == [] and gw.deleted == []
+    assert len(gw.reports) == 1
+
+
+async def test_flood_from_privileged_ignored(storage, chat):
+    gw = FakeGateway()
+    clock = Clock()
+    pipe = make(storage, gw, llm=ham(), clock=clock)
+    for i in range(5):
+        clock.t = 1000 + i
+        await pipe.handle(msg(text="копия рекламного сообщения про уборку"), is_privileged=True)
+    assert gw.banned == [] and gw.muted == []
+
+
+async def test_approved_flood_alerts_instead_of_action(storage, chat):
+    # Флуд от старожила (угнанный аккаунт/рейд) - алерт с кнопками, не авто-бан:
+    # та же политика, что у hard-фильтра для approved.
+    gw = FakeGateway()
+    clock = Clock()
+    pipe = make(storage, gw, llm=ham(), clock=clock)
+    storage.get_or_create_user(-100, 555)
+    storage.approve_user(-100, 555)
+    for i in range(3):
+        clock.t = 1000 + i
+        await pipe.handle_veteran(msg(text="одно и то же длинное рекламное сообщение"), is_privileged=False)
+    assert gw.banned == [] and gw.muted == []
+    assert len(gw.topic_messages) == 1
+    alert = gw.topic_messages[0]
+    assert "флуд" in alert["text"].lower()
+    assert [b[0] for b in alert["buttons"]]  # кнопки модерации есть
+
+
+async def test_slow_messages_are_not_flood(storage, chat):
+    gw = FakeGateway()
+    clock = Clock()
+    pipe = make(storage, gw, llm=ham(), clock=clock)
+    for i in range(6):
+        clock.t = 1000 + i * 300
+        await pipe.handle(msg(text=f"сообщение {i}"), is_privileged=False)
+    assert gw.banned == [] and gw.muted == []
+
+
+async def test_edit_does_not_count_toward_flood(storage, chat):
+    # Правка - не новое сообщение: три edit'а одного текста не флуд.
+    gw = FakeGateway()
+    clock = Clock()
+    pipe = make(storage, gw, llm=ham(), clock=clock)
+    for i in range(3):
+        clock.t = 1000 + i
+        await pipe.handle(msg(text="текст", is_edit=True), is_privileged=False, count_clean=False)
+    assert gw.banned == [] and gw.muted == []

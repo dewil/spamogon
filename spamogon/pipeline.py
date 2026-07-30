@@ -13,8 +13,9 @@ from collections.abc import Awaitable, Callable
 
 from . import reports
 from .config import Config
+from .detection.flood import FloodTracker
 from .detection.hardfilter import hard_hit
-from .detection.ladder import Action, evaluate
+from .detection.ladder import Action, Decision, evaluate
 from .detection.llm import LlmVerdict
 from .gateway import BanOutcome, TelegramGateway
 from .models import IncomingMessage, Signals, UserStatus
@@ -27,6 +28,15 @@ RECONCILE_INTERVAL_S = 60  # период фонового добивания н
 RECONCILE_GRACE_S = 120  # R2: runtime-reconcile не трогает intent моложе grace (in-flight enforce)
 INTENT_REPORT_TTL_S = 86400  # R4: сколько дожимать доставку отчёта, прежде чем сдаться
 VETERAN_ALERT_THROTTLE_S = 600  # hard-алерт на (чат, юзер) не чаще раза в 10 минут
+
+# FR-018 анти-флуд. Повторы одного текста ловятся жестче, чем разные сообщения:
+# три копии - типовой спам-burst, а шесть разных сообщений за 10 с бывает и у
+# живого человека в горячем споре. Троттлинг не нужен: трекер чистит историю
+# ключа после вердикта, поэтому одно срабатывание на серию.
+FLOOD_WINDOW_ANY_S = 10.0
+FLOOD_MAX_ANY = 6
+FLOOD_WINDOW_SAME_S = 120.0
+FLOOD_MAX_SAME = 3
 
 CasCheck = Callable[[int], Awaitable[bool]]
 LlmClassify = Callable[[str, Signals, str], Awaitable["LlmVerdict | None"]]
@@ -54,6 +64,12 @@ class Pipeline:
         # R2: ключи (chat_id, user_id) с живым _enforce_ban - reconcile их не
         # трогает независимо от возраста intent (один event loop, гонок нет).
         self._inflight: set[tuple[int, int]] = set()
+        self._flood = FloodTracker(
+            window_any_s=FLOOD_WINDOW_ANY_S,
+            max_any=FLOOD_MAX_ANY,
+            window_same_s=FLOOD_WINDOW_SAME_S,
+            max_same=FLOOD_MAX_SAME,
+        )
 
     async def handle(
         self, msg: IncomingMessage, *, is_privileged: bool, count_clean: bool = True
@@ -62,6 +78,14 @@ class Pipeline:
         if chat is None:
             return
         user = self._storage.get_or_create_user(msg.chat_id, msg.user_id)
+        # FR-018: флуд-слой ДО LLM. Дешево, детерминированно и работает, когда
+        # LLM недоступна (иначе fail-open пропускал всю волну). Правки не
+        # считаем новыми сообщениями (как и в счетчике чистых, A-004).
+        if not is_privileged and not msg.is_edit:
+            hit = self._flood.record(msg.chat_id, msg.user_id, msg.text, self._clock())
+            if hit is not None:
+                await self._handle_flood(msg, chat, hit)
+                return
         stopwords = self._storage.list_stopwords(msg.chat_id)
         # Имя топика форум-чата едет в LLM через Signals (user-часть, данные) -
         # см. filters.extract_signals; в операторский system_prompt не подмешиваем
@@ -130,6 +154,13 @@ class Pipeline:
         chat = self._storage.get_chat(msg.chat_id)
         if chat is None:
             return
+        # FR-018: флуд от старожила (угнанный аккаунт, рейд) - алерт с кнопками,
+        # НЕ авто-действие: та же политика, что у hard-фильтра для approved.
+        if not msg.is_edit:
+            hit = self._flood.record(msg.chat_id, msg.user_id, msg.text, self._clock())
+            if hit is not None:
+                await self._alert_veteran_flood(msg, chat, hit)
+                return
         phrase = hard_hit(msg.text)
         if phrase is None:
             return
@@ -170,6 +201,33 @@ class Pipeline:
         if delivered:
             # Событие пишем только по факту доставленного алерта.
             self._storage.log_event(msg.chat_id, msg.user_id, kind="hard_alert", layer="hard")
+
+    async def _alert_veteran_flood(self, msg: IncomingMessage, chat, hit) -> None:
+        """Алерт о флуде approved-пользователя (FR-018) - решает человек."""
+        self._storage.log_event(msg.chat_id, msg.user_id, kind="flood_alert", layer="flood")
+        text = reports.flood_alert(msg, hit.reason)
+        buttons = [
+            ("Забанить", reports.veteran_ban_cb(msg.chat_id, msg.user_id, msg.message_id)),
+            ("Мут", reports.veteran_mute_cb(msg.chat_id, msg.user_id, msg.message_id)),
+            ("Игнор", reports.report_ignore_cb(msg.chat_id, msg.user_id)),
+        ]
+        await self._gw.send_topic_message(chat.topic_id, text, buttons=buttons)
+
+    async def _handle_flood(self, msg: IncomingMessage, chat, hit) -> None:
+        """Действие по вердикту флуд-слоя для новичка (FR-018).
+
+        Идем теми же ветками, что и спам-вердикт лесенки: watch - только отчет,
+        иначе per-chat действие (мут/бан). Слой в отчете - "флуд", чтобы в
+        топике было видно, что сработал дешевый детектор, а не LLM.
+        """
+        self._storage.log_event(msg.chat_id, msg.user_id, kind="check", layer="flood")
+        decision = Decision(action=Action.BAN, layer="flood", reason=hit.reason)
+        if chat.watch:
+            await self._watch_detect(msg, chat.topic_id, decision)
+        elif chat.action == "mute":
+            await self._enforce_mute(msg, chat.topic_id, decision)
+        else:
+            await self._enforce_ban(msg, chat.topic_id, decision)
 
     async def alert_bot_added(
         self, chat_id: int, adder_name: str, adder_id: int, bots, *, adder_is_admin: bool = False
