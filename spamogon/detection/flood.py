@@ -43,6 +43,9 @@ class FloodHit:
     kind: str  # "same" - повторы одного текста, "burst" - много сообщений подряд
     count: int
     reason: str
+    # id ПЕРВОГО сообщения серии: отчет ведет на начало флуда, а не на
+    # последнее сообщение - иначе непонятно, с чего все началось.
+    first_message_id: int = 0
 
 
 class FloodTracker:
@@ -58,47 +61,66 @@ class FloodTracker:
         self._max_any = max_any
         self._window_same_s = window_same_s
         self._max_same = max_same
-        # (chat_id, user_id) -> deque[(ts, normalized_text)]
-        self._history: dict[tuple[int, int], deque[tuple[float, str]]] = {}
+        # (chat_id, user_id) -> deque[(ts, normalized_text, message_id)]
+        self._history: dict[tuple[int, int], deque[tuple[float, str, int]]] = {}
 
     def tracked_keys(self) -> int:
         """Сколько ключей держится в памяти (для тестов и диагностики)."""
         return len(self._history)
 
-    def record(self, chat_id: int, user_id: int, text: str, now: float) -> FloodHit | None:
+    def record(
+        self,
+        chat_id: int,
+        user_id: int,
+        text: str,
+        now: float,
+        message_id: int = 0,
+        has_media: bool = False,
+    ) -> FloodHit | None:
         """Учесть сообщение и вернуть вердикт, если сработал порог.
+
+        has_media выводит сообщение из правила "копии": при фото/видео полезная
+        нагрузка в медиа, а подпись у серии объявлений повторяется штатно
+        (инцидент 2026-08-04: три РАЗНЫХ фото с одной подписью в топике
+        "Барахолка" домового чата были приняты за спам-копии). Сравнивать
+        медиа мы не умеем, поэтому по тексту такие сообщения не судим - для них
+        остается только burst.
 
         После вердикта история ключа чистится: иначе каждое следующее сообщение
         флудера давало бы новый вердикт (мут уже применен, отчеты бы дублировались).
         """
         self._prune(now)
         key = (chat_id, user_id)
-        norm = normalize(text)
+        # Медиа под правило копий не идет - в истории у него пустой текст, как у
+        # сообщения без подписи.
+        norm = "" if has_media else normalize(text)
         hist = self._history.setdefault(key, deque())
-        hist.append((now, norm))
+        hist.append((now, norm, message_id))
         # Держим в очереди только то, что может попасть хотя бы в одно окно.
         horizon = now - max(self._window_any_s, self._window_same_s)
         while hist and hist[0][0] < horizon:
             hist.popleft()
 
-        same = 0
+        same_rows = []
         if len(norm) >= MIN_SAME_LEN:
-            same = sum(1 for ts, t in hist if t == norm and now - ts <= self._window_same_s)
-        if same >= self._max_same:
+            same_rows = [r for r in hist if r[1] == norm and now - r[0] <= self._window_same_s]
+        if len(same_rows) >= self._max_same:
             del self._history[key]
             return FloodHit(
                 kind="same",
-                count=same,
-                reason=f"{same} одинаковых сообщения за {int(self._window_same_s)} с",
+                count=len(same_rows),
+                reason=f"{len(same_rows)} одинаковых сообщения за {int(self._window_same_s)} с",
+                first_message_id=same_rows[0][2],
             )
 
-        burst = sum(1 for ts, _ in hist if now - ts <= self._window_any_s)
-        if burst >= self._max_any:
+        burst_rows = [r for r in hist if now - r[0] <= self._window_any_s]
+        if len(burst_rows) >= self._max_any:
             del self._history[key]
             return FloodHit(
                 kind="burst",
-                count=burst,
-                reason=f"{burst} сообщений за {int(self._window_any_s)} с",
+                count=len(burst_rows),
+                reason=f"{len(burst_rows)} сообщений за {int(self._window_any_s)} с",
+                first_message_id=burst_rows[0][2],
             )
         return None
 

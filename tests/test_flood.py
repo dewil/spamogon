@@ -128,3 +128,50 @@ def test_long_identical_messages_still_flood():
     assert t.record(-100, 555, text, now=1000) is None
     assert t.record(-100, 555, text, now=1010) is None
     assert t.record(-100, 555, text, now=1020) is not None
+
+
+def test_hit_carries_first_message_of_streak():
+    # Для ссылки в отчете нужен id ПЕРВОГО сообщения серии, а не последнего.
+    t = tracker()
+    text = "срочно нужна уборка, готова работать за 1000 в час"
+    t.record(-100, 555, text, now=1000, message_id=90)
+    t.record(-100, 555, text, now=1001, message_id=95)
+    hit = t.record(-100, 555, text, now=1002, message_id=99)
+    assert hit is not None and hit.first_message_id == 90
+
+
+def test_burst_hit_carries_first_message_too():
+    t = tracker(window_any_s=10.0, max_any=3)
+    t.record(-100, 555, "раз", now=1000, message_id=11)
+    t.record(-100, 555, "два", now=1001, message_id=12)
+    hit = t.record(-100, 555, "три", now=1002, message_id=13)
+    assert hit is not None and hit.kind == "burst" and hit.first_message_id == 11
+
+
+def test_photo_captions_are_not_identical_copies():
+    # Инцидент 2026-08-04 ("Барахолка"): три РАЗНЫХ фото с одной подписью -
+    # серия объявлений, а не спам-копии. Полезная нагрузка в медиа, сравнить
+    # ее мы не можем, поэтому по подписи не судим.
+    t = tracker()
+    cap = "Бесплатно. Только все вместе, что на фото"
+    for i in range(5):
+        assert t.record(-100, 555, cap, now=1000 + i * 10, message_id=90 + i,
+                        has_media=True) is None
+
+
+def test_media_still_counts_toward_burst():
+    # Защита не снята: быстрый вал фото ловится правилом burst.
+    t = tracker(window_any_s=10.0, max_any=3)
+    t.record(-100, 555, "фото", now=1000, message_id=1, has_media=True)
+    t.record(-100, 555, "фото", now=1001, message_id=2, has_media=True)
+    hit = t.record(-100, 555, "фото", now=1002, message_id=3, has_media=True)
+    assert hit is not None and hit.kind == "burst"
+
+
+def test_text_copies_without_media_still_flood():
+    # Обычная копипаста без медиа по-прежнему ловится.
+    t = tracker()
+    text = "срочно нужна уборка, готова работать за 1000 в час"
+    for i in range(2):
+        assert t.record(-100, 555, text, now=1000 + i, message_id=i) is None
+    assert t.record(-100, 555, text, now=1002, message_id=3) is not None

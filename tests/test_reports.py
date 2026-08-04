@@ -123,3 +123,40 @@ def test_ban_report_without_edit_has_no_marker():
 def test_mute_report_marks_edited_message():
     text = reports.mute_action_report(m(is_edit=True), layer="llm", reason="реклама")
     assert "после правки" in text.lower()
+
+
+# --- ссылка на сообщение в чате ---------------------------------------------
+
+
+def test_message_link_for_supergroup():
+    # Приватная супергруппа: ссылка вида t.me/c/<id без -100>/<message_id>.
+    assert reports.message_link(-1001451438097, 4242) == "https://t.me/c/1451438097/4242"
+
+
+def test_message_link_absent_for_non_supergroup():
+    # Обычная группа/лички: такой ссылки не существует - молчим, а не врем.
+    assert reports.message_link(-4242, 7) is None
+    assert reports.message_link(555, 7) is None
+    assert reports.message_link(-1001451438097, 0) is None
+
+
+def test_ban_report_carries_link_to_message():
+    text = reports.ban_report(m(chat_id=-1001451438097, message_id=99),
+                              layer="llm", reason="реклама", watch=True)
+    assert "https://t.me/c/1451438097/99" in text
+
+
+def test_flood_report_links_first_message_of_streak():
+    # Вердикт про 3 сообщения - вести должен на ПЕРВОЕ из них, а не на
+    # последнее, иначе непонятно, с чего началась серия (запрос dwl 04.08).
+    text = reports.ban_report(m(chat_id=-1001451438097, message_id=99),
+                              layer="flood", reason="3 одинаковых сообщения за 120 с",
+                              watch=True, link_message_id=90)
+    assert "https://t.me/c/1451438097/90" in text
+    assert "/99" not in text
+
+
+def test_veteran_and_flood_alerts_carry_link():
+    msg = m(chat_id=-1001451438097, message_id=77)
+    assert "https://t.me/c/1451438097/77" in reports.veteran_alert(msg, "казино")
+    assert "https://t.me/c/1451438097/70" in reports.flood_alert(msg, "3 копии", link_message_id=70)

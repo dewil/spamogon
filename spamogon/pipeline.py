@@ -82,7 +82,8 @@ class Pipeline:
         # LLM недоступна (иначе fail-open пропускал всю волну). Правки не
         # считаем новыми сообщениями (как и в счетчике чистых, A-004).
         if not is_privileged and not msg.is_edit:
-            hit = self._flood.record(msg.chat_id, msg.user_id, msg.text, self._clock())
+            hit = self._flood.record(msg.chat_id, msg.user_id, msg.text, self._clock(),
+                                     message_id=msg.message_id, has_media=msg.has_media)
             if hit is not None:
                 await self._handle_flood(msg, chat, hit)
                 return
@@ -157,7 +158,8 @@ class Pipeline:
         # FR-018: флуд от старожила (угнанный аккаунт, рейд) - алерт с кнопками,
         # НЕ авто-действие: та же политика, что у hard-фильтра для approved.
         if not msg.is_edit:
-            hit = self._flood.record(msg.chat_id, msg.user_id, msg.text, self._clock())
+            hit = self._flood.record(msg.chat_id, msg.user_id, msg.text, self._clock(),
+                                     message_id=msg.message_id, has_media=msg.has_media)
             if hit is not None:
                 await self._alert_veteran_flood(msg, chat, hit)
                 return
@@ -205,7 +207,7 @@ class Pipeline:
     async def _alert_veteran_flood(self, msg: IncomingMessage, chat, hit) -> None:
         """Алерт о флуде approved-пользователя (FR-018) - решает человек."""
         self._storage.log_event(msg.chat_id, msg.user_id, kind="flood_alert", layer="flood")
-        text = reports.flood_alert(msg, hit.reason)
+        text = reports.flood_alert(msg, hit.reason, link_message_id=hit.first_message_id)
         buttons = [
             ("Забанить", reports.veteran_ban_cb(msg.chat_id, msg.user_id, msg.message_id)),
             ("Мут", reports.veteran_mute_cb(msg.chat_id, msg.user_id, msg.message_id)),
@@ -222,12 +224,13 @@ class Pipeline:
         """
         self._storage.log_event(msg.chat_id, msg.user_id, kind="check", layer="flood")
         decision = Decision(action=Action.BAN, layer="flood", reason=hit.reason)
+        link = hit.first_message_id or None
         if chat.watch:
-            await self._watch_detect(msg, chat.topic_id, decision)
+            await self._watch_detect(msg, chat.topic_id, decision, link)
         elif chat.action == "mute":
-            await self._enforce_mute(msg, chat.topic_id, decision)
+            await self._enforce_mute(msg, chat.topic_id, decision, link)
         else:
-            await self._enforce_ban(msg, chat.topic_id, decision)
+            await self._enforce_ban(msg, chat.topic_id, decision, link)
 
     async def alert_bot_added(
         self, chat_id: int, adder_name: str, adder_id: int, bots, *, adder_is_admin: bool = False
@@ -260,7 +263,7 @@ class Pipeline:
             ]
             await self._gw.send_topic_message(chat.topic_id, text, buttons=buttons)
 
-    async def _enforce_mute(self, msg, topic_id, decision) -> None:
+    async def _enforce_mute(self, msg, topic_id, decision, link_message_id=None) -> None:
         """Auto-mute (действие чата "mute"): удалить + замутить вместо бана.
 
         Без intent-механики намеренно: статус остаётся NEWCOMER, поэтому
@@ -296,7 +299,8 @@ class Pipeline:
             )
             return
         self._storage.log_event(msg.chat_id, msg.user_id, kind="mute", layer=decision.layer)
-        text = reports.mute_action_report(msg, decision.layer, decision.reason)
+        text = reports.mute_action_report(msg, decision.layer, decision.reason,
+                                          link_message_id=link_message_id)
         buttons = [
             ("Размутить", reports.unmute_cb(msg.chat_id, msg.user_id)),
             ("Забанить", reports.report_ban_cb(msg.chat_id, msg.user_id)),
@@ -310,12 +314,13 @@ class Pipeline:
                 f"/unmute {msg.user_id} для размута.",
             )
 
-    async def _watch_detect(self, msg, topic_id, decision) -> None:
+    async def _watch_detect(self, msg, topic_id, decision, link_message_id=None) -> None:
         self._storage.log_event(msg.chat_id, msg.user_id, kind="watch_detect", layer=decision.layer)
-        text = reports.ban_report(msg, decision.layer, decision.reason, watch=True)
+        text = reports.ban_report(msg, decision.layer, decision.reason, watch=True,
+                                  link_message_id=link_message_id)
         await self._gw.send_report(topic_id, text, unban_target=None)
 
-    async def _enforce_ban(self, msg, topic_id, decision) -> None:
+    async def _enforce_ban(self, msg, topic_id, decision, link_message_id=None) -> None:
         # B-006 + B-003: атомарно столбим durable-намерение ДО Telegram-бана.
         # Если упадём между Telegram-баном и записью статуса, намерение переживёт
         # рестарт (reconcile_pending_bans). Одновременно это замок идемпотентности:
@@ -327,11 +332,11 @@ class Pipeline:
         key = (msg.chat_id, msg.user_id)
         self._inflight.add(key)
         try:
-            await self._enforce_ban_claimed(msg, topic_id, decision)
+            await self._enforce_ban_claimed(msg, topic_id, decision, link_message_id)
         finally:
             self._inflight.discard(key)
 
-    async def _enforce_ban_claimed(self, msg, topic_id, decision) -> None:
+    async def _enforce_ban_claimed(self, msg, topic_id, decision, link_message_id=None) -> None:
         await self._gw.delete_message(msg.chat_id, msg.message_id)
         # ЭТАП-2: admin-race ghost ban, см. docs/dev/todo-mvp-fixes-r4.md (B2/B6a).
         # Если админ approve/unban ровно в миллисекундной гонке с этим сетевым
@@ -362,7 +367,8 @@ class Pipeline:
         self._storage.log_event(msg.chat_id, msg.user_id, kind="ban", layer=decision.layer)
         # R4: intent снимаем только после доставленного отчёта - иначе кнопка
         # разбана потеряна; недоставленный отчёт дошлёт runtime-reconcile.
-        text = reports.ban_report(msg, decision.layer, decision.reason, watch=False)
+        text = reports.ban_report(msg, decision.layer, decision.reason, watch=False,
+                                  link_message_id=link_message_id)
         sent = await self._gw.send_report(topic_id, text, unban_target=(msg.chat_id, msg.user_id))
         if sent:
             self._storage.clear_ban_intent(msg.chat_id, msg.user_id)

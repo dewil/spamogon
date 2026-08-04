@@ -39,6 +39,28 @@ def _clamp(text: str, reserve: int = 0) -> str:
     return text[:keep] + _CLAMP_MARK
 
 
+def message_link(chat_id: int, message_id: int) -> str | None:
+    """Ссылка на сообщение в защищаемом чате, чтобы из отчета можно было перейти.
+
+    Работает для супергрупп (id вида -100…): t.me/c/<id без -100>/<message_id>;
+    ссылка открывается у участников чата. Для обычных групп и лички такой формы
+    у Telegram нет - возвращаем None и молчим, а не выдаем нерабочий URL.
+    """
+    if not message_id:
+        return None
+    s = str(chat_id)
+    if not s.startswith("-100") or len(s) <= 4:
+        return None
+    return f"https://t.me/c/{s[4:]}/{message_id}"
+
+
+def _link_line(msg: IncomingMessage, link_message_id: int | None = None) -> str | None:
+    """Строка со ссылкой. link_message_id перекрывает id сообщения - нужен
+    флуду: вердикт про серию, а вести он должен на ПЕРВОЕ ее сообщение."""
+    link = message_link(msg.chat_id, link_message_id or msg.message_id)
+    return f"Ссылка: {link}" if link else None
+
+
 def _identity(msg: IncomingMessage) -> str:
     if msg.author_username:
         return f"{msg.author_name} (@{msg.author_username}, id={msg.user_id})"
@@ -52,13 +74,15 @@ def _quote(text: str) -> str:
     return "\n".join("> " + line for line in body.splitlines())
 
 
-def ban_report(msg: IncomingMessage, layer: str, reason: str, watch: bool) -> str:
+def ban_report(msg: IncomingMessage, layer: str, reason: str, watch: bool,
+               link_message_id: int | None = None) -> str:
     label = _LAYER_LABEL.get(layer, layer.upper())
     head = "👀 Обнаружен спам" if watch else "🚫 Бан"
     lines = [
         f"{head} [{label}]",
         f"Пользователь: {_identity(msg)}",
         f"Причина: {reason}",
+        _link_line(msg, link_message_id),
         _EDIT_NOTE if msg.is_edit else None,
         "Сообщение:",
         _quote(msg.text),
@@ -117,13 +141,15 @@ def report_forward(
     return body + suffix
 
 
-def mute_action_report(msg: IncomingMessage, layer: str, reason: str) -> str:
+def mute_action_report(msg: IncomingMessage, layer: str, reason: str,
+                       link_message_id: int | None = None) -> str:
     """Отчёт auto-mute (действие чата "mute"): мут вместо бана, с эскалацией."""
     label = _LAYER_LABEL.get(layer, layer.upper() if layer else "-")
     lines = [
         f"🔇 Мут [{label}]",
         f"Пользователь: {_identity(msg)}",
         f"Причина: {reason}",
+        _link_line(msg, link_message_id),
         _EDIT_NOTE if msg.is_edit else None,
         "Сообщение:",
         _quote(msg.text),
@@ -141,13 +167,15 @@ def veteran_alert(msg: IncomingMessage, phrase: str) -> str:
         "⚠️ Hard-фильтр: подозрительное сообщение от approved-пользователя",
         f"Пользователь: {_identity(msg)}",
         f"Сработало: «{phrase}»",
+        _link_line(msg),
         "Сообщение:",
         _quote(msg.text),
     ]
-    return _clamp("\n".join(lines))
+    return _clamp("\n".join(x for x in lines if x))
 
 
-def flood_alert(msg: IncomingMessage, reason: str) -> str:
+def flood_alert(msg: IncomingMessage, reason: str,
+                link_message_id: int | None = None) -> str:
     """Алерт о флуде approved-пользователя (FR-018).
 
     Для старожила флуд - не приговор, а сигнал: бывает угнанный аккаунт или
@@ -157,10 +185,11 @@ def flood_alert(msg: IncomingMessage, reason: str) -> str:
         "⚠️ Флуд от approved-пользователя",
         f"Пользователь: {_identity(msg)}",
         f"Сработало: {reason}",
+        _link_line(msg, link_message_id),
         "Сообщение:",
         _quote(msg.text),
     ]
-    return _clamp("\n".join(lines))
+    return _clamp("\n".join(x for x in lines if x))
 
 
 def unban_note(admin_name: str) -> str:

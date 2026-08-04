@@ -840,3 +840,38 @@ async def test_edit_does_not_count_toward_flood(storage, chat):
         clock.t = 1000 + i
         await pipe.handle(msg(text="текст", is_edit=True), is_privileged=False, count_clean=False)
     assert gw.banned == [] and gw.muted == []
+
+
+async def test_flood_report_links_first_message_not_last(storage):
+    # Запрос dwl 2026-08-04: отчет говорит про 3 сообщения - вести должен на
+    # первое из них, иначе из топика непонятно, с чего началась серия.
+    storage.add_chat(chat_id=-1001451438097, topic_id=7, title="Дом")
+    storage.set_watch(-1001451438097, True)
+    gw = FakeGateway()
+    clock = Clock()
+    pipe = make(storage, gw, llm=ham(), clock=clock)
+    for i, mid in enumerate((90, 95, 99)):
+        clock.t = 1000 + i
+        await pipe.handle(
+            msg(chat_id=-1001451438097, message_id=mid,
+                text="одно и то же длинное рекламное сообщение"),
+            is_privileged=False,
+        )
+    text = gw.reports[-1]["text"]
+    assert "https://t.me/c/1451438097/90" in text and "/99" not in text
+
+
+async def test_photo_series_with_same_caption_is_not_flood(storage, chat):
+    # Инцидент "Барахолка": три РАЗНЫХ фото с одинаковой подписью - объявления,
+    # а не спам-копии. Подпись под правило копий не идет.
+    gw = FakeGateway()
+    clock = Clock()
+    pipe = make(storage, gw, llm=ham(), clock=clock)
+    for i in range(3):
+        clock.t = 1000 + i * 20
+        await pipe.handle(
+            msg(text="Бесплатно. Только все вместе, что на фото", has_media=True,
+                message_id=90 + i),
+            is_privileged=False,
+        )
+    assert gw.banned == [] and gw.muted == [] and gw.reports == []
