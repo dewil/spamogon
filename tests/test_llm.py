@@ -7,6 +7,10 @@ from spamogon.detection.llm import LlmVerdict, _build_messages, classify
 from spamogon.models import Signals
 
 
+async def _no_sleep(sec):
+    """Тесты не спят по-настоящему: паузы ретраев проверяются отдельно."""
+
+
 def completion(content):
     return {"choices": [{"message": {"content": content}}]}
 
@@ -45,22 +49,29 @@ async def test_classify_retries_once_then_succeeds():
         return httpx.Response(200, json=completion('{"verdict": "spam", "reason": "x"}'))
 
     async with client_returning(handler) as c:
-        v = await classify("t", Signals(), "", client=c, model="m", token="t", base_url="http://llm")
+        v = await classify("t", Signals(), "", client=c, model="m", token="t",
+                           base_url="http://llm", sleep=_no_sleep)
     assert calls["n"] == 2
     assert v.is_spam is True
 
 
 async def test_classify_returns_none_after_retry_fails():
     calls = {"n": 0}
+    slept = []
 
     def handler(request):
         calls["n"] += 1
         return httpx.Response(500, text="boom")
 
+    async def sleep(sec):
+        slept.append(sec)
+
     async with client_returning(handler) as c:
-        v = await classify("t", Signals(), "", client=c, model="m", token="t", base_url="http://llm")
+        v = await classify("t", Signals(), "", client=c, model="m", token="t",
+                           base_url="http://llm", sleep=sleep)
     assert v is None
-    assert calls["n"] == 2  # первичная попытка + один ретрай
+    assert calls["n"] == 3   # первичная попытка + два ретрая (дефолт retries=2)
+    assert slept == [1.0, 3.0]  # с паузой, а не подряд
 
 
 async def test_classify_returns_none_on_unparseable_json():
@@ -177,3 +188,90 @@ def test_author_name_passed_to_llm_as_data():
     user = messages[1]["content"]
     assert "казино тут" in user
     assert "казино тут" not in system
+
+
+# --- ретраи с бэкоффом ------------------------------------------------------
+
+
+async def test_retries_with_backoff_before_giving_up():
+    # Канал на ru2 рвет соединения (обрывы кроном каскада): мгновенный повтор
+    # попадает в то же окно сбоя. Ждем между попытками.
+    import httpx
+    from spamogon.detection.llm import classify
+    from spamogon.models import Signals
+
+    slept = []
+    attempts = []
+
+    async def sleep(sec):
+        slept.append(sec)
+
+    class Client:
+        async def post(self, url, **kw):
+            attempts.append(1)
+            raise httpx.ConnectError("канал лег")
+
+    res = await classify("текст", Signals(), "", client=Client(), model="m", token="t",
+                         base_url="http://llm", retries=2, sleep=sleep)
+    assert res is None
+    assert len(attempts) == 3        # первая + два ретрая
+    assert slept == [1.0, 3.0]       # пауза растет, последняя попытка без сна
+
+
+async def test_second_attempt_succeeds_after_pause():
+    import httpx
+    from spamogon.detection.llm import classify
+    from spamogon.models import Signals
+
+    calls = []
+
+    class Resp:
+        status_code = 200
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"choices": [{"message": {"content": '{"verdict":"spam","reason":"р"}'}}]}
+
+    class Client:
+        async def post(self, url, **kw):
+            calls.append(1)
+            if len(calls) == 1:
+                raise httpx.ConnectError("первый обрыв")
+            return Resp()
+
+    async def sleep(sec):
+        pass
+
+    res = await classify("текст", Signals(), "", client=Client(), model="m", token="t",
+                         base_url="http://llm", retries=2, sleep=sleep)
+    assert res is not None and res.is_spam and len(calls) == 2
+
+
+async def test_invalid_verdict_is_not_retried_forever():
+    # Кривой ответ модели (не spam/ham) - тоже недоступность, но ретраить его
+    # столько же раз, сколько сетевой сбой, незачем: ответ пришел.
+    from spamogon.detection.llm import classify
+    from spamogon.models import Signals
+
+    calls = []
+
+    class Resp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"choices": [{"message": {"content": '{"verdict":"unknown"}'}}]}
+
+    class Client:
+        async def post(self, url, **kw):
+            calls.append(1)
+            return Resp()
+
+    async def sleep(sec):
+        pass
+
+    res = await classify("текст", Signals(), "", client=Client(), model="m", token="t",
+                         base_url="http://llm", retries=2, sleep=sleep)
+    assert res is None and len(calls) == 1

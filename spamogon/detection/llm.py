@@ -7,12 +7,21 @@ OpenAI-совместимый chat/completions endpoint. Структуриро�
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from dataclasses import dataclass
 
 import httpx
 
 from ..models import Signals
+
+log = logging.getLogger("spamogon.llm")
+
+# Паузы между попытками. Мгновенный повтор попадает в то же окно сбоя канала
+# (на боевой ноде соединения рвутся пачками), поэтому ждем - и ждем дольше со
+# второй попытки. Последняя попытка спит не перед собой, а не спит вовсе.
+BACKOFF_S = (1.0, 3.0)
 
 _SYSTEM_BASE = (
     "Ты - антиспам-модератор Telegram-чата. Определи, спам ли сообщение новичка. "
@@ -101,8 +110,16 @@ async def classify(
     model: str,
     token: str,
     base_url: str,
-    retries: int = 1,
+    retries: int = 2,
+    sleep=asyncio.sleep,
 ) -> LlmVerdict | None:
+    """Вердикт LLM или None (недоступность -> fail-open у вызывающего).
+
+    Сетевые сбои ретраятся с паузой: канал до провайдера рвется пачками, и
+    повтор без ожидания попадает в то же окно. Кривой ответ модели (не-JSON,
+    вердикт вне spam/ham) не ретраится - ответ пришел, повтор при temperature=0
+    даст то же самое; такое сообщение просто проходит с пометкой в топик.
+    """
     payload = {
         "model": model,
         "messages": _build_messages(text, signals, system_prompt),
@@ -116,10 +133,19 @@ async def classify(
             resp = await client.post(url, json=payload, headers=headers)
             resp.raise_for_status()
             return _parse(resp.json())
-        except (httpx.HTTPError, KeyError, ValueError, IndexError, TypeError, AttributeError):
-            # A-003: валидный JSON неверной формы (choices=null, content=null)
-            # раньше ронял TypeError/AttributeError мимо except - теперь это
-            # трактуется как недоступность LLM.
+        except httpx.HTTPError as e:
+            # Сбой канала или ответ 4xx/5xx (в т.ч. 429) - лечится повтором.
             if attempt >= retries:
+                log.warning("LLM недоступна после %d попыток: %s", attempt + 1, e)
                 return None
+            pause = BACKOFF_S[min(attempt, len(BACKOFF_S) - 1)]
+            log.info("LLM: попытка %d не удалась (%s), повтор через %.0f с",
+                     attempt + 1, e, pause)
+            await sleep(pause)
+        except (KeyError, ValueError, IndexError, TypeError, AttributeError) as e:
+            # A-003: ответ пришел, но разобрать нечего (choices=null,
+            # content=null, вердикт вне spam/ham). Повтор бессмыслен -
+            # трактуем как недоступность и выходим сразу.
+            log.warning("LLM вернула неразбираемый ответ: %s", e)
+            return None
     return None
