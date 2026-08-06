@@ -875,3 +875,26 @@ async def test_photo_series_with_same_caption_is_not_flood(storage, chat):
             is_privileged=False,
         )
     assert gw.banned == [] and gw.muted == [] and gw.reports == []
+
+
+async def test_textless_messages_do_not_build_trust(storage, chat):
+    # Три фото без подписи не должны давать авто-approve: иначе спамер копит
+    # доверие картинками, а потом пишет текст уже как approved (его проверяет
+    # только узкий hard-фильтр).
+    gw = FakeGateway()
+    pipe = make(storage, gw, llm=ham())
+    for i in range(4):
+        await pipe.handle(msg(text="", has_media=True, message_id=10 + i),
+                          is_privileged=False)
+    user = storage.get_or_create_user(-100, 555)
+    assert user.status == UserStatus.NEWCOMER and user.msg_count == 0
+    # проверки при этом видимы в статистике - слепой зоны не появилось
+    assert storage.stats(-100, now=1000)["all"]["checked"] == 4
+
+
+async def test_text_messages_still_build_trust(storage, chat):
+    gw = FakeGateway()
+    pipe = make(storage, gw, llm=ham())
+    for i in range(3):
+        await pipe.handle(msg(text="привет соседи", message_id=10 + i), is_privileged=False)
+    assert storage.get_or_create_user(-100, 555).status == UserStatus.APPROVED

@@ -56,6 +56,14 @@ async def evaluate(
     # 4. Дешевые фильтры -> сигналы (не вердикт).
     signals = extract_signals(msg, stopwords)
 
+    # 4a. Нет текста - классифицировать нечего. LLM видит только текст и на
+    # пустой строке домысливает вердикт: ложняк 2026-08-05 - фото без подписи
+    # получило "спам: пустое сообщение". Картинку мы не анализируем, поэтому
+    # пропускаем; известные спамеры уже отсеяны CAS выше, а серия таких
+    # сообщений остается за флуд-слоем (burst).
+    if not msg.text.strip():
+        return Decision(Action.PASS_CLEAN, signals=signals)
+
     # 5. LLM: финальный вердикт.
     verdict = await llm_classify(msg.text, signals, system_prompt)
     if verdict is None:

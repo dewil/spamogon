@@ -120,6 +120,12 @@ class Pipeline:
                 # (спам-бот умеет молчать до атаки), каждое сообщение
                 # неодобренного бота проверяется заново. Белый список - /approve.
                 return
+            if not msg.text.strip():
+                # Сообщение без текста лесенка пропускает не разобравшись (в
+                # LLM его не отправляем, см. ladder 4a), поэтому и доверия оно
+                # не дает: иначе тремя фото без подписи копится авто-approve, а
+                # дальше текст спамера проверяет только узкий hard-фильтр.
+                return
             self._storage.count_clean_message(
                 msg.chat_id, msg.user_id, self._config.newcomer_threshold
             )

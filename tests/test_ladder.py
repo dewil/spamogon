@@ -115,3 +115,63 @@ async def test_signals_computed_and_passed_to_llm():
     assert captured["signals"].stopword_hits == ["казино"]
     assert captured["signals"].num_links == 1
     assert captured["prompt"] == "крипта"
+
+
+async def test_message_without_text_is_not_sent_to_llm():
+    # Ложняк 2026-08-05: у сообщения нет текста (фото/стикер без подписи), LLM
+    # видит пустую строку и выдает "спам: пустое сообщение". Классифицировать
+    # там нечего - в LLM такое не отправляем вовсе.
+    called = []
+
+    async def llm(text, signals, system_prompt):
+        called.append(text)
+        return LlmVerdict(True, "пустое сообщение")
+
+    decision = await evaluate(
+        msg(text="", has_media=True),
+        user=newcomer(),
+        stopwords=[],
+        system_prompt="",
+        is_privileged=False,
+        threshold=3,
+        cas_check=cas_false,
+        llm_classify=llm,
+    )
+    assert called == []
+    assert decision.action == Action.PASS_CLEAN
+
+
+async def test_whitespace_only_message_is_not_sent_to_llm():
+    called = []
+
+    async def llm(text, signals, system_prompt):
+        called.append(text)
+        return LlmVerdict(True, "спам")
+
+    decision = await evaluate(
+        msg(text="   \n  "),
+        user=newcomer(),
+        stopwords=[],
+        system_prompt="",
+        is_privileged=False,
+        threshold=3,
+        cas_check=cas_false,
+        llm_classify=llm,
+    )
+    assert called == [] and decision.action == Action.PASS_CLEAN
+
+
+async def test_cas_still_catches_textless_spammer():
+    # Гвард: у сообщения без текста CAS-проверка остается - известный спамер
+    # ловится и без единого символа.
+    decision = await evaluate(
+        msg(text="", has_media=True),
+        user=newcomer(),
+        stopwords=[],
+        system_prompt="",
+        is_privileged=False,
+        threshold=3,
+        cas_check=cas_true,
+        llm_classify=llm_const(LlmVerdict(True, 'спам')),
+    )
+    assert decision.action == Action.BAN and decision.layer == "cas"
