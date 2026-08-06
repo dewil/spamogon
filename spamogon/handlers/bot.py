@@ -60,6 +60,7 @@ def to_incoming(m: Message) -> IncomingMessage:
         author_name=u.full_name if u else "",
         author_username=u.username if u else None,
         is_bot=bool(u.is_bot) if u else False,
+        media_group_id=getattr(m, "media_group_id", None),
     )
 
 

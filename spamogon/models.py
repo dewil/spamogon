@@ -52,6 +52,9 @@ class IncomingMessage:
     author_username: str | None = None
     # FR-015: отправитель - аккаунт-бот (не копит авто-approve в pipeline).
     is_bot: bool = False
+    # id альбома (media_group): Telegram шлет фото пачки отдельными
+    # сообщениями и подпись вешает только на первое - склейка в detection.albums.
+    media_group_id: str | None = None
     # A-003: это перепроверка отредактированного сообщения - отчет помечается,
     # иначе второй похожий отчет не отличить от нового сообщения.
     is_edit: bool = False

@@ -7,12 +7,14 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import time
 from collections.abc import Awaitable, Callable
 
 from . import reports
 from .config import Config
+from .detection.albums import AlbumTracker
 from .detection.flood import FloodTracker
 from .detection.hardfilter import hard_hit
 from .detection.ladder import Action, Decision, evaluate
@@ -64,6 +66,7 @@ class Pipeline:
         # R2: ключи (chat_id, user_id) с живым _enforce_ban - reconcile их не
         # трогает независимо от возраста intent (один event loop, гонок нет).
         self._inflight: set[tuple[int, int]] = set()
+        self._albums = AlbumTracker()
         self._flood = FloodTracker(
             window_any_s=FLOOD_WINDOW_ANY_S,
             max_any=FLOOD_MAX_ANY,
@@ -77,11 +80,28 @@ class Pipeline:
         chat = self._storage.get_chat(msg.chat_id)
         if chat is None:
             return
+        gid = msg.media_group_id
+        if gid:
+            # Альбом: подпись висит только на первой части, остальные приходят
+            # пустыми. Судим все части по подписи публикации (ложняк 2026-08-05).
+            text = self._albums.remember(
+                msg.chat_id, gid, msg.message_id, msg.text, self._clock()
+            )
+            if text != msg.text:
+                msg = dataclasses.replace(msg, text=text)
+            if self._albums.is_spam(msg.chat_id, gid):
+                # Публикация уже признана спамом - опоздавшую часть просто
+                # удаляем: разбирать и отчитываться повторно незачем.
+                await self._gw.delete_message(msg.chat_id, msg.message_id)
+                return
         user = self._storage.get_or_create_user(msg.chat_id, msg.user_id)
         # FR-018: флуд-слой ДО LLM. Дешево, детерминированно и работает, когда
         # LLM недоступна (иначе fail-open пропускал всю волну). Правки не
         # считаем новыми сообщениями (как и в счетчике чистых, A-004).
-        if not is_privileged and not msg.is_edit:
+        counts_for_flood = not gid or self._albums.is_first(
+            msg.chat_id, gid, msg.message_id, self._clock()
+        )
+        if not is_privileged and not msg.is_edit and counts_for_flood:
             hit = self._flood.record(msg.chat_id, msg.user_id, msg.text, self._clock(),
                                      message_id=msg.message_id, has_media=msg.has_media)
             if hit is not None:
@@ -138,6 +158,10 @@ class Pipeline:
         fresh_chat = self._storage.get_chat(msg.chat_id)
         fresh_user = self._storage.get_or_create_user(msg.chat_id, msg.user_id)
         if fresh_chat is None or fresh_user.status != UserStatus.NEWCOMER:
+            return
+        if gid and not self._albums.claim_report(msg.chat_id, gid):
+            # Вердикт по этой публикации уже вынесен: альбом из четырех фото
+            # не должен давать четыре отчета.
             return
         self._storage.log_event(msg.chat_id, msg.user_id, kind="check", layer=decision.layer)
         if fresh_chat.watch:
@@ -269,6 +293,19 @@ class Pipeline:
             ]
             await self._gw.send_topic_message(chat.topic_id, text, buttons=buttons)
 
+    async def _delete_message_or_album(self, msg) -> None:
+        """Удалить сообщение, а для альбома - все его известные части.
+
+        Иначе из публикации в четыре фото исчезает одно, а реклама остается.
+        Пометка spam нужна опоздавшим частям: они удаляются на входе.
+        """
+        ids = [msg.message_id]
+        if msg.media_group_id:
+            self._albums.mark_spam(msg.chat_id, msg.media_group_id)
+            ids = self._albums.message_ids(msg.chat_id, msg.media_group_id) or ids
+        for mid in ids:
+            await self._gw.delete_message(msg.chat_id, mid)
+
     async def _enforce_mute(self, msg, topic_id, decision, link_message_id=None) -> None:
         """Auto-mute (действие чата "mute"): удалить + замутить вместо бана.
 
@@ -286,7 +323,7 @@ class Pipeline:
         if self._storage.is_muted(msg.chat_id, msg.user_id):
             return
         self._storage.set_muted(msg.chat_id, msg.user_id, True)
-        await self._gw.delete_message(msg.chat_id, msg.message_id)
+        await self._delete_message_or_album(msg)
         ok = await self._gw.mute_member(msg.chat_id, msg.user_id)
         if not ok:
             self._storage.set_muted(msg.chat_id, msg.user_id, False)  # откат claim
@@ -343,7 +380,7 @@ class Pipeline:
             self._inflight.discard(key)
 
     async def _enforce_ban_claimed(self, msg, topic_id, decision, link_message_id=None) -> None:
-        await self._gw.delete_message(msg.chat_id, msg.message_id)
+        await self._delete_message_or_album(msg)
         # ЭТАП-2: admin-race ghost ban, см. docs/dev/todo-mvp-fixes-r4.md (B2/B6a).
         # Если админ approve/unban ровно в миллисекундной гонке с этим сетевым
         # ban_member, возможен ghost-ban (забанен в Telegram, APPROVED в БД) без

@@ -898,3 +898,60 @@ async def test_text_messages_still_build_trust(storage, chat):
     for i in range(3):
         await pipe.handle(msg(text="привет соседи", message_id=10 + i), is_privileged=False)
     assert storage.get_or_create_user(-100, 555).status == UserStatus.APPROVED
+
+
+# --- альбомы (media_group) --------------------------------------------------
+
+
+async def test_album_parts_inherit_caption_and_are_checked(storage, chat):
+    # Подпись висит на первом фото; остальные части альбома судим по ней же.
+    seen = []
+
+    async def llm(text, signals, system_prompt):
+        seen.append(text)
+        return LlmVerdict(False, "")
+
+    gw = FakeGateway()
+    pipe = make(storage, gw, llm=llm)
+    await pipe.handle(msg(text="продам диван 5000", has_media=True, message_id=10,
+                          media_group_id="g1"), is_privileged=False)
+    await pipe.handle(msg(text="", has_media=True, message_id=11,
+                          media_group_id="g1"), is_privileged=False)
+    assert seen == ["продам диван 5000", "продам диван 5000"]
+
+
+async def test_album_gives_one_report_not_per_part(storage, chat):
+    # Один вердикт на публикацию: иначе альбом из четырех фото = четыре отчета.
+    gw = FakeGateway()
+    pipe = make(storage, gw, llm=spam("реклама"))
+    storage.set_watch(-100, True)
+    for mid in (10, 11, 12):
+        await pipe.handle(msg(text="реклама услуг" if mid == 10 else "",
+                              has_media=True, message_id=mid, media_group_id="g1"),
+                          is_privileged=False)
+    assert len(gw.reports) == 1
+
+
+async def test_album_ban_deletes_all_parts(storage, chat):
+    # Спам в альбоме - удаляем публикацию целиком, а не одно фото из четырех.
+    gw = FakeGateway()
+    pipe = make(storage, gw, llm=spam("реклама"))
+    for mid in (10, 11, 12):
+        await pipe.handle(msg(text="реклама услуг" if mid == 10 else "",
+                              has_media=True, message_id=mid, media_group_id="g1"),
+                          is_privileged=False)
+    assert sorted(m for _, m in gw.deleted) == [10, 11, 12]
+
+
+async def test_album_counts_as_one_message_for_flood(storage, chat):
+    # Альбом - одна публикация: шесть фото одной пачкой не должны выглядеть
+    # как burst из шести сообщений (в "Барахолке" альбомами торгуют штатно).
+    gw = FakeGateway()
+    clock = Clock()
+    pipe = make(storage, gw, llm=ham(), clock=clock)
+    for i in range(6):
+        clock.t = 1000 + i
+        await pipe.handle(msg(text="продам вещи" if i == 0 else "", has_media=True,
+                              message_id=10 + i, media_group_id="g1"),
+                          is_privileged=False)
+    assert gw.banned == [] and gw.muted == []
