@@ -15,6 +15,8 @@ from collections.abc import Awaitable, Callable
 from . import reports
 from .captcha import challenge as captcha_challenge, sweep_expired
 from .crosschat import propagate_ban
+from .quarantine import QUARANTINE_WINDOW_S, start_quarantine
+from .quarantine import sweep_expired as sweep_quarantines
 from .config import Config
 from .detection.albums import AlbumTracker
 from .detection.flood import FloodTracker
@@ -168,6 +170,10 @@ class Pipeline:
         self._storage.log_event(msg.chat_id, msg.user_id, kind="check", layer=decision.layer)
         if fresh_chat.watch:
             await self._watch_detect(msg, fresh_chat.topic_id, decision)
+        elif fresh_chat.action == "quarantine":
+            # FR-024: мягкий режим - кнопка апелляции вместо мгновенного бана.
+            await start_quarantine(self._storage, self._gw, msg.chat_id, msg.user_id,
+                                   msg.message_id, decision.reason, clock=self._clock)
         elif fresh_chat.action == "mute":
             await self._enforce_mute(msg, fresh_chat.topic_id, decision)
         else:
@@ -259,6 +265,9 @@ class Pipeline:
         link = hit.first_message_id or None
         if chat.watch:
             await self._watch_detect(msg, chat.topic_id, decision, link)
+        elif chat.action == "quarantine":
+            await start_quarantine(self._storage, self._gw, msg.chat_id, msg.user_id,
+                                   msg.message_id, decision.reason, clock=self._clock)
         elif chat.action == "mute":
             await self._enforce_mute(msg, chat.topic_id, decision, link)
         else:
@@ -271,6 +280,26 @@ class Pipeline:
                                     clock=self._clock)
         except Exception:  # noqa: BLE001
             log.exception("капча: не удалось выдать (chat=%s, user=%s)", chat_id, user_id)
+
+    async def sweep_quarantines(self) -> None:
+        """FR-024: добить просроченные окна апелляции. Отдельный быстрый проход:
+        окно 10 с, минутный reconcile его не догонит."""
+        try:
+            await sweep_quarantines(self._storage, self._gw, now=self._clock())
+        except Exception:  # noqa: BLE001
+            log.exception("карантин: проход по просроченным сорвался")
+
+    async def run_quarantine_sweeper(self, *, interval_s: float = 3.0,
+                                     sleep=asyncio.sleep) -> None:
+        """Фоновая задача под карантин: дешевый SELECT раз в несколько секунд."""
+        while True:
+            await sleep(interval_s)
+            try:
+                await self.sweep_quarantines()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                log.exception("карантин: цикл прохода сорвался, продолжаем")
 
     async def sweep_captchas(self) -> None:
         """FR-023: добить просроченные капчи (зовется из периодического прохода)."""

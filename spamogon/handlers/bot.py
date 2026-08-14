@@ -18,8 +18,9 @@ from .. import reports
 from ..admin import Admin
 from ..config import Config
 from ..captcha import pass_captcha
+from ..quarantine import vouch
 from ..detection.hardfilter import hard_hit
-from ..models import IncomingMessage
+from ..models import IncomingMessage, UserStatus
 from ..participant import ReportHandler
 from ..pipeline import Pipeline
 from ..storage import Storage
@@ -364,6 +365,20 @@ def _register_callbacks(dp: Dispatcher, admin: Admin, storage: Storage, gateway)
             await cb.answer("Готово")
             return
         action, chat_id, user_id = parsed
+        if action == "vch":
+            # user_id здесь - message_id сообщения под карантином (см. vouch_cb).
+            message_id = user_id
+            voucher = storage.get_or_create_user(chat_id, cb.from_user.id)
+            if voucher.status == UserStatus.NEWCOMER:
+                # Новичок за новичка не ручается: иначе спамер приводит второй
+                # аккаунт и спасает себя им.
+                await cb.answer("Ручаться за сообщения могут только участники чата")
+                return
+            ok = await vouch(storage, gateway, chat_id, message_id,
+                             voucher_id=cb.from_user.id)
+            await cb.answer("Спасибо, сообщение оставлено" if ok
+                            else "Нельзя: это ваше сообщение либо окно уже закрыто")
+            return
         if action == "cap":
             # Капчу проходит только тот, кому она выдана: чужое нажатие - отказ.
             if cb.from_user.id != user_id:
@@ -488,8 +503,9 @@ def _register_admin(router: Router, storage: Storage, admin: Admin, gateway, con
         if chat is None:
             return
         arg = (command.args or "").strip().lower()
-        if arg not in ("ban", "mute"):
-            await gateway.send_topic_message(chat.topic_id, "Использование: /action ban|mute")
+        if arg not in ("ban", "mute", "quarantine"):
+            await gateway.send_topic_message(
+                chat.topic_id, "Использование: /action ban|mute|quarantine")
             return
         await admin.action(chat.chat_id, arg)
 

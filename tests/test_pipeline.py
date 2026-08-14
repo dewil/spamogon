@@ -966,3 +966,23 @@ async def test_auto_ban_mutes_user_in_other_chats(storage, chat):
     assert (-100, 555) in gw.banned          # в своем чате бан
     assert (-200, 555) in gw.muted           # в соседнем - мут, не бан
     assert (-200, 555) not in gw.banned
+
+
+async def test_quarantine_mode_appeals_instead_of_banning(storage, chat):
+    # FR-024: в режиме quarantine спам получает кнопку, а не мгновенный бан.
+    storage.set_action(-100, "quarantine")
+    gw = FakeGateway()
+    pipe = make(storage, gw, llm=spam("реклама"))
+    await pipe.handle(msg(text="реклама услуг", message_id=42), is_privileged=False)
+    assert gw.banned == [] and gw.deleted == []
+    assert gw.chat_messages and [b[0] for b in gw.chat_messages[-1]["buttons"]] == ["Это не спам"]
+    assert storage.has_pending_quarantine(-100, 42) is True
+
+
+async def test_quarantine_mode_in_watch_only_reports(storage, chat):
+    storage.set_action(-100, "quarantine")
+    storage.set_watch(-100, True)
+    gw = FakeGateway()
+    pipe = make(storage, gw, llm=spam("реклама"))
+    await pipe.handle(msg(text="реклама услуг", message_id=42), is_privileged=False)
+    assert gw.chat_messages == [] and len(gw.reports) == 1

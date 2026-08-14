@@ -226,6 +226,34 @@ def cross_chat_summary(acted, notified, failed) -> str | None:
     return _clamp("\n".join(lines))
 
 
+def quarantine_prompt(reason: str, window_s: float) -> str:
+    """Реплика бота в самом чате: окно апелляции (FR-024)."""
+    return _clamp(
+        f"🤔 Похоже на спам ({reason}). Если это не так - нажмите кнопку, "
+        f"иначе сообщение будет удалено через {int(window_s)} секунд.\n"
+        f"Автор за себя нажать не может."
+    )
+
+
+def quarantine_vouched_notice(user_id: int, voucher_id: int) -> str:
+    return _clamp(f"✅ Карантин снят: за сообщение id={user_id} вступился "
+                  f"участник id={voucher_id}, сообщение оставлено.")
+
+
+def quarantine_expired_notice(user_id: int, reason: str) -> str:
+    return _clamp(f"🗑 Карантин истек: за сообщение id={user_id} никто не вступился, "
+                  f"удалено. Причина подозрения: {reason}.")
+
+
+def quarantine_failed_notice(user_id: int, message_id: int) -> str:
+    return _clamp(f"⚠️ Карантин не поставлен (не удалось отправить кнопку в чат): "
+                  f"сообщение {message_id} от id={user_id} осталось без проверки.")
+
+
+def vouch_cb(chat_id: int, message_id: int) -> str:
+    return f"vch:{chat_id}:{message_id}"
+
+
 def captcha_prompt(name: str, user_id: int, timeout_s: float) -> str:
     """Сообщение с кнопкой в самом чате (FR-023). Пишется для человека, а не
     для админа: он видит его среди обычных сообщений чата."""
@@ -321,7 +349,7 @@ def unmute_note(admin_name: str) -> str:
     return f"🔊 Размутил: {admin_name}"
 
 
-_KNOWN = {"unban", "rban", "rign", "unmute", "cap"}
+_KNOWN = {"unban", "rban", "rign", "unmute", "cap", "vch"}
 _KNOWN_WITH_MSG = {"hban", "hmut"}  # 4-частные: несут message_id
 
 

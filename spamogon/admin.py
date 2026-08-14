@@ -37,7 +37,7 @@ HELP_TEXT = (
     "\n"
     "В топике конкретного чата:\n"
     "/watch on|off - обучение / боевой режим\n"
-    "/action ban|mute - что делать со спамом новичка: бан или мут (мягче)\n"
+    "/action ban|mute|quarantine - что делать со спамом новичка\n"
     "/captcha on|off - капча на входе: кнопка \"Подтвердить\", иначе кик\n"
     "/stats - статистика по чату\n"
     "/setprompt <текст> - доп. инструкция LLM для этого чата\n"
@@ -184,9 +184,11 @@ class Admin:
         if chat is None:
             return
         self._storage.set_action(chat_id, mode)
-        label = (
-            "mute (мут вместо бана, эскалация кнопкой)" if mode == "mute" else "ban (бан)"
-        )
+        label = {
+            "mute": "mute (мут вместо бана, эскалация кнопкой)",
+            "quarantine": ("quarantine (кнопка «Это не спам» на 10 секунд; никто не "
+                           "вступился - сообщение удаляется, автор остается в чате)"),
+        }.get(mode, "ban (бан)")
         await self._gw.send_topic_message(
             chat.topic_id, f"Действие на спам новичков: {label}."
         )

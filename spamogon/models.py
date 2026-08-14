@@ -66,6 +66,19 @@ class IncomingMessage:
 
 
 @dataclass(frozen=True)
+class PendingQuarantine:
+    """Подозрительное сообщение под апелляцией (FR-024): ждем, вступится ли
+    кто-то из чата, иначе удаляем по истечении окна."""
+
+    chat_id: int
+    message_id: int
+    user_id: int
+    bot_message_id: int
+    reason: str
+    deadline_ts: float
+
+
+@dataclass(frozen=True)
 class PendingCaptcha:
     """Новичок, которому выдана капча: ждем нажатия до дедлайна (FR-023)."""
 

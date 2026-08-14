@@ -9,7 +9,7 @@ from __future__ import annotations
 import sqlite3
 import time
 
-from .models import BanIntent, Chat, PendingCaptcha, User, UserStatus
+from .models import BanIntent, Chat, PendingCaptcha, PendingQuarantine, User, UserStatus
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS chats (
@@ -47,6 +47,16 @@ CREATE TABLE IF NOT EXISTS ban_intents (
     ts         REAL NOT NULL,
     PRIMARY KEY (chat_id, user_id)
 );
+CREATE TABLE IF NOT EXISTS pending_quarantines (
+    chat_id        INTEGER NOT NULL,
+    message_id     INTEGER NOT NULL,
+    user_id        INTEGER NOT NULL,
+    bot_message_id INTEGER NOT NULL,
+    reason         TEXT    NOT NULL DEFAULT '',
+    deadline_ts    REAL    NOT NULL,
+    PRIMARY KEY (chat_id, message_id)
+);
+
 CREATE TABLE IF NOT EXISTS pending_captchas (
     chat_id     INTEGER NOT NULL,
     user_id     INTEGER NOT NULL,
@@ -140,6 +150,43 @@ class Storage:
         self._conn.execute("DELETE FROM chats WHERE chat_id=?", (chat_id,))
         self._conn.execute("DELETE FROM topic_names WHERE chat_id=?", (chat_id,))
         self._conn.commit()
+
+    def add_pending_quarantine(self, chat_id: int, message_id: int, user_id: int,
+                               bot_message_id: int, reason: str, deadline_ts: float) -> None:
+        """Записать окно апелляции (FR-024). Durable: рестарт не должен оставить
+        подозрительное сообщение в чате навсегда - просроченные добивает проход."""
+        self._conn.execute(
+            "INSERT OR REPLACE INTO pending_quarantines "
+            "(chat_id, message_id, user_id, bot_message_id, reason, deadline_ts) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (chat_id, message_id, user_id, bot_message_id, reason, deadline_ts),
+        )
+        self._conn.commit()
+
+    def get_pending_quarantine(self, chat_id: int, message_id: int) -> PendingQuarantine | None:
+        row = self._conn.execute(
+            "SELECT chat_id, message_id, user_id, bot_message_id, reason, deadline_ts "
+            "FROM pending_quarantines WHERE chat_id=? AND message_id=?",
+            (chat_id, message_id),
+        ).fetchone()
+        return _quarantine(row)
+
+    def has_pending_quarantine(self, chat_id: int, message_id: int) -> bool:
+        return self.get_pending_quarantine(chat_id, message_id) is not None
+
+    def clear_pending_quarantine(self, chat_id: int, message_id: int) -> None:
+        self._conn.execute(
+            "DELETE FROM pending_quarantines WHERE chat_id=? AND message_id=?",
+            (chat_id, message_id),
+        )
+        self._conn.commit()
+
+    def list_expired_quarantines(self, now: float) -> list[PendingQuarantine]:
+        rows = self._conn.execute(
+            "SELECT chat_id, message_id, user_id, bot_message_id, reason, deadline_ts "
+            "FROM pending_quarantines WHERE deadline_ts <= ?", (now,)
+        ).fetchall()
+        return [_quarantine(r) for r in rows]
 
     def set_captcha(self, chat_id: int, on: bool) -> None:
         self._conn.execute(
@@ -531,6 +578,19 @@ def _chat(row: sqlite3.Row | None) -> Chat | None:
         llm_prompt=row["llm_prompt"],
         action=row["action"] if "action" in row.keys() else "ban",
         captcha=bool(row["captcha"]) if "captcha" in row.keys() else False,
+    )
+
+
+def _quarantine(row: sqlite3.Row | None) -> PendingQuarantine | None:
+    if row is None:
+        return None
+    return PendingQuarantine(
+        chat_id=row["chat_id"],
+        message_id=row["message_id"],
+        user_id=row["user_id"],
+        bot_message_id=row["bot_message_id"],
+        reason=row["reason"],
+        deadline_ts=row["deadline_ts"],
     )
 
 

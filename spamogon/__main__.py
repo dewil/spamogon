@@ -85,15 +85,17 @@ async def _run(config: Config) -> None:
         # B-004+B-006b: периодический runtime-reconcile рядом с long-polling -
         # добивает баны, зависшие уже во время работы (flood/краш), без рестарта.
         reconcile_task = asyncio.create_task(pipeline.run_periodic_reconcile())
+        quarantine_task = asyncio.create_task(pipeline.run_quarantine_sweeper())
         log.info("Спамогон запущен, long-polling начат")
         try:
             await dp.start_polling(bot)
         finally:
-            reconcile_task.cancel()
-            try:
-                await reconcile_task
-            except asyncio.CancelledError:
-                pass
+            for task in (reconcile_task, quarantine_task):
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
             await bot.session.close()
             storage.close()
 
