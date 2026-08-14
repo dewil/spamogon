@@ -507,3 +507,16 @@ async def test_chats_lists_action_mode(storage, gw, admin):
     storage.set_action(-100, "mute")
     await admin.list_chats(reply_topic=GENERAL)
     assert "mute" in gw.topic_messages[-1]["text"]
+
+
+async def test_manual_ban_bans_user_in_other_chats(storage, gw, admin):
+    # FR-022: ручной бан - решение человека, разносится баном.
+    storage.add_chat(-100, topic_id=7, title="Исходный")
+    storage.add_chat(-200, topic_id=8, title="Соседний")
+    await admin.ban(chat_id=-100, user_id=555, admin_name="Петя")
+    assert (-200, 555) in gw.banned and gw.muted == []
+    # в топике исходного чата - сводка, в топике соседнего - уведомление
+    summary = [m["text"] for m in gw.topic_messages if "ограничен в:" in m["text"]]
+    notice = [m for m in gw.topic_messages if m["topic_id"] == 8]
+    assert summary and "Соседний" in summary[0]
+    assert notice and "Исходный" in notice[0]["text"]

@@ -13,6 +13,7 @@ import time
 from collections.abc import Awaitable, Callable
 
 from . import reports
+from .crosschat import propagate_ban
 from .config import Config
 from .detection.albums import AlbumTracker
 from .detection.flood import FloodTracker
@@ -415,6 +416,25 @@ class Pipeline:
         sent = await self._gw.send_report(topic_id, text, unban_target=(msg.chat_id, msg.user_id))
         if sent:
             self._storage.clear_ban_intent(msg.chat_id, msg.user_id)
+        # FR-022: автовердикт - не приговор для соседних чатов, там мут.
+        await self._propagate(msg.chat_id, msg.user_id, topic_id, manual=False)
+
+    async def _propagate(self, chat_id: int, user_id: int, topic_id: int, *,
+                         manual: bool) -> None:
+        """Кросс-чатовая реакция + сводка в топик исходного чата (FR-022).
+
+        Сбой здесь не должен ронять обработку сообщения: бан в своем чате уже
+        применен, соседние чаты - бонус.
+        """
+        try:
+            res = await propagate_ban(self._storage, self._gw, origin_chat_id=chat_id,
+                                      user_id=user_id, manual=manual)
+        except Exception:  # noqa: BLE001
+            log.exception("кросс-чатовая реакция сорвалась (chat=%s, user=%s)", chat_id, user_id)
+            return
+        summary = reports.cross_chat_summary(res.acted, res.notified, res.failed)
+        if summary:
+            await self._gw.send_notice(topic_id, summary)
 
     async def _compensate_unban(self, chat_id: int, user_id: int, topic_id: int) -> None:
         """Снять Telegram-бан после конкурентного approve админа (R1).

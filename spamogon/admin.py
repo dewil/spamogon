@@ -10,6 +10,7 @@ gateway в топик, откуда пришла команда (хендлер�
 from __future__ import annotations
 
 from . import reports
+from .crosschat import propagate_ban
 from .config import Config
 from .gateway import BanOutcome, TelegramGateway
 from .models import UserStatus
@@ -282,6 +283,15 @@ class Admin:
         await self._gw.send_topic_message(
             topic_id, note, buttons=[("Разбанить", reports.unban_cb(chat_id, user_id))]
         )
+        # FR-022: ручной бан - решение человека, в остальных чатах тоже бан.
+        try:
+            res = await propagate_ban(self._storage, self._gw, origin_chat_id=chat_id,
+                                      user_id=user_id, manual=True)
+        except Exception:  # noqa: BLE001
+            return
+        summary = reports.cross_chat_summary(res.acted, res.notified, res.failed)
+        if summary:
+            await self._gw.send_topic_message(topic_id, summary)
 
     async def ban(
         self, chat_id: int, user_id: int, admin_name: str, message_id: int | None = None

@@ -955,3 +955,14 @@ async def test_album_counts_as_one_message_for_flood(storage, chat):
                               message_id=10 + i, media_group_id="g1"),
                           is_privileged=False)
     assert gw.banned == [] and gw.muted == []
+
+
+async def test_auto_ban_mutes_user_in_other_chats(storage, chat):
+    # FR-022: спамер, пойманный автоматикой, в остальных чатах получает мут.
+    storage.add_chat(chat_id=-200, topic_id=8, title="Соседний")
+    gw = FakeGateway()
+    pipe = make(storage, gw, llm=spam("реклама"))
+    await pipe.handle(msg(text="реклама услуг"), is_privileged=False)
+    assert (-100, 555) in gw.banned          # в своем чате бан
+    assert (-200, 555) in gw.muted           # в соседнем - мут, не бан
+    assert (-200, 555) not in gw.banned

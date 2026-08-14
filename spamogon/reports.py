@@ -192,6 +192,40 @@ def flood_alert(msg: IncomingMessage, reason: str,
     return _clamp("\n".join(x for x in lines if x))
 
 
+def cross_chat_notice(origin_title: str, user_id: int, *, manual: bool, watch: bool) -> str:
+    """Уведомление в топик соседнего чата о кросс-чатовой реакции (FR-022).
+
+    Ограничение не должно появляться молча: через месяц никто не вспомнит,
+    откуда взялся мут. Поэтому в тексте - откуда прилетело и что сделано.
+    """
+    what = "забанен" if manual else "признан спамером"
+    if watch:
+        action = "watch: действий не было, чат в обучении"
+    else:
+        action = "здесь забанен" if manual else "здесь превентивно замучен"
+    lines = [
+        "🔗 Кросс-чат: реакция из другого чата",
+        f"Пользователь: id={user_id}",
+        f"Причина: {what} в чате «{origin_title}»",
+        action,
+    ]
+    return _clamp("\n".join(lines))
+
+
+def cross_chat_summary(acted, notified, failed) -> str | None:
+    """Сводка в топик исходного чата: что случилось в остальных чатах."""
+    if not (acted or notified or failed):
+        return None
+    lines = ["🔗 Кросс-чат:"]
+    if acted:
+        lines.append("ограничен в: " + ", ".join(acted))
+    if notified:
+        lines.append("сообщено (обучение): " + ", ".join(notified))
+    if failed:
+        lines.append("не удалось (нет прав): " + ", ".join(failed))
+    return _clamp("\n".join(lines))
+
+
 def unban_note(admin_name: str) -> str:
     return f"✅ Разбанил: {admin_name}"
 
