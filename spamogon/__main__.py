@@ -50,6 +50,7 @@ def _make_llm_classify(client: httpx.AsyncClient, config: Config):
             model=config.llm_model,
             token=config.llm_token,
             base_url=config.llm_base_url,
+            fallback_models=config.llm_fallback_models,
         )
 
     return llm_classify

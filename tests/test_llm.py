@@ -275,3 +275,65 @@ async def test_invalid_verdict_is_not_retried_forever():
     res = await classify("текст", Signals(), "", client=Client(), model="m", token="t",
                          base_url="http://llm", retries=2, sleep=sleep)
     assert res is None and len(calls) == 1
+
+
+# --- фолбэк на запасную модель ----------------------------------------------
+
+
+def test_model_sequence_keeps_primary_until_last_attempt():
+    # Платим только когда бесплатный пул реально занят: первые попытки идут на
+    # основной модели, запасная включается на последней.
+    from spamogon.detection.llm import model_sequence
+
+    assert model_sequence("free", ["paid"], attempts=3) == ["free", "free", "paid"]
+    assert model_sequence("free", [], attempts=3) == ["free", "free", "free"]
+    assert model_sequence("free", ["p1", "p2"], attempts=3) == ["free", "p1", "p2"]
+    # запасных больше, чем попыток - хотя бы одна попытка на основной
+    assert model_sequence("free", ["p1", "p2", "p3"], attempts=2) == ["free", "p1"]
+
+
+async def test_falls_back_to_paid_model_on_429():
+    import httpx
+    from spamogon.detection.llm import classify
+    from spamogon.models import Signals
+
+    used = []
+
+    class Resp:
+        def __init__(self, ok):
+            self.ok = ok
+
+        def raise_for_status(self):
+            if not self.ok:
+                raise httpx.HTTPStatusError("429", request=None, response=None)
+
+        def json(self):
+            return {"choices": [{"message": {"content": '{"verdict":"ham","reason":"ок"}'}}]}
+
+    class Client:
+        async def post(self, url, json=None, headers=None):
+            used.append(json["model"])
+            return Resp(ok=json["model"] == "paid")
+
+    res = await classify("текст", Signals(), "", client=Client(), model="free",
+                         token="t", base_url="http://llm", fallback_models=["paid"],
+                         sleep=_no_sleep)
+    assert used == ["free", "free", "paid"]
+    assert res is not None and res.is_spam is False
+
+
+async def test_no_fallback_configured_keeps_old_behavior():
+    import httpx
+    from spamogon.detection.llm import classify
+    from spamogon.models import Signals
+
+    used = []
+
+    class Client:
+        async def post(self, url, json=None, headers=None):
+            used.append(json["model"])
+            raise httpx.ConnectError("нет связи")
+
+    res = await classify("текст", Signals(), "", client=Client(), model="free",
+                         token="t", base_url="http://llm", sleep=_no_sleep)
+    assert used == ["free", "free", "free"] and res is None

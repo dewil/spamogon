@@ -30,6 +30,9 @@ class Config:
     db_path: str = DEFAULT_DB_PATH
     https_proxy: str | None = None
     newcomer_threshold: int = NEWCOMER_THRESHOLD
+    # Запасные модели на последние попытки: бесплатный пул отдает 429 при
+    # своей загрузке (боевые отказы 08.2026), платная снимает уведомления.
+    llm_fallback_models: tuple[str, ...] = ()
 
 
 def _as_int(env: dict, key: str) -> int:
@@ -81,6 +84,9 @@ def load_config(env: dict | None = None, dotenv_path: str = ".env") -> Config:
         owner_id=_as_int(env, "OWNER_ID"),
         llm_base_url=env["LLM_BASE_URL"],
         llm_model=env["LLM_MODEL"],
+        llm_fallback_models=tuple(
+            m.strip() for m in (env.get("LLM_FALLBACK_MODELS") or "").split(",") if m.strip()
+        ),
         llm_token=env["LLM_TOKEN"],
         db_path=env.get("DB_PATH") or DEFAULT_DB_PATH,
         https_proxy=env.get("HTTPS_PROXY") or None,

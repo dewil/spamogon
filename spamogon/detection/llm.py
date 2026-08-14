@@ -37,6 +37,19 @@ _SYSTEM_BASE = (
 MAX_TEXT_LEN = 4000
 
 
+def model_sequence(model: str, fallbacks, attempts: int) -> list[str]:
+    """Какую модель брать на каждой попытке.
+
+    Основная модель держится до последних попыток, запасные включаются в
+    хвосте: бесплатный пул отдает 429 при своей загрузке, но обычно
+    отпускает со второй попытки (4 отказа из 6 за 10 дней вылечились
+    повтором). Платим только когда он реально занят.
+    """
+    tail = list(fallbacks or [])[: max(0, attempts - 1)]
+    head = [model] * (attempts - len(tail))
+    return head + tail
+
+
 @dataclass(frozen=True)
 class LlmVerdict:
     is_spam: bool
@@ -111,6 +124,7 @@ async def classify(
     token: str,
     base_url: str,
     retries: int = 2,
+    fallback_models=None,
     sleep=asyncio.sleep,
 ) -> LlmVerdict | None:
     """Вердикт LLM или None (недоступность -> fail-open у вызывающего).
@@ -119,16 +133,22 @@ async def classify(
     повтор без ожидания попадает в то же окно. Кривой ответ модели (не-JSON,
     вердикт вне spam/ham) не ретраится - ответ пришел, повтор при temperature=0
     даст то же самое; такое сообщение просто проходит с пометкой в топик.
+
+    fallback_models - запасные модели на последние попытки (см. model_sequence):
+    бесплатный пул отдает 429 при загрузке, платная модель снимает уведомления
+    "LLM недоступен" ценой копеек за редкие вызовы.
     """
-    payload = {
-        "model": model,
-        "messages": _build_messages(text, signals, system_prompt),
-        "temperature": 0,
-        "response_format": {"type": "json_object"},
-    }
+    messages = _build_messages(text, signals, system_prompt)
     headers = {"Authorization": f"Bearer {token}"}
     url = f"{base_url.rstrip('/')}/chat/completions"
+    models = model_sequence(model, fallback_models, retries + 1)
     for attempt in range(retries + 1):
+        payload = {
+            "model": models[attempt],
+            "messages": messages,
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+        }
         try:
             resp = await client.post(url, json=payload, headers=headers)
             resp.raise_for_status()
@@ -136,11 +156,12 @@ async def classify(
         except httpx.HTTPError as e:
             # Сбой канала или ответ 4xx/5xx (в т.ч. 429) - лечится повтором.
             if attempt >= retries:
-                log.warning("LLM недоступна после %d попыток: %s", attempt + 1, e)
+                log.warning("LLM недоступна после %d попыток (модель %s): %s",
+                            attempt + 1, models[attempt], e)
                 return None
             pause = BACKOFF_S[min(attempt, len(BACKOFF_S) - 1)]
-            log.info("LLM: попытка %d не удалась (%s), повтор через %.0f с",
-                     attempt + 1, e, pause)
+            log.info("LLM: попытка %d на %s не удалась (%s), через %.0f с пробуем %s",
+                     attempt + 1, models[attempt], e, pause, models[attempt + 1])
             await sleep(pause)
         except (KeyError, ValueError, IndexError, TypeError, AttributeError) as e:
             # A-003: ответ пришел, но разобрать нечего (choices=null,

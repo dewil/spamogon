@@ -89,3 +89,15 @@ def test_real_env_overrides_dotenv(tmp_path):
     merged = load_dotenv(str(p))
     # приоритет реального окружения задаётся в load_config: env поверх файла.
     assert merged["KEY"] == "from_file"
+
+
+def test_fallback_models_parsed_from_env():
+    # Запасные модели - список через запятую; пробелы и пустые элементы чистим.
+    cfg = load_config({**BASE_ENV,
+                       "LLM_FALLBACK_MODELS": " openai/gpt-4o-mini , , google/gemini-2.0-flash-001 "})
+    assert list(cfg.llm_fallback_models) == ["openai/gpt-4o-mini", "google/gemini-2.0-flash-001"]
+
+
+def test_fallback_models_default_empty():
+    cfg = load_config(BASE_ENV)
+    assert cfg.llm_fallback_models == ()
