@@ -28,6 +28,9 @@ class FakeGateway:
         self.reports: list[dict] = []
         self.notices: list[dict] = []
         self.topic_messages: list[dict] = []
+        # FR-023: сообщения в сам защищаемый чат (капча), с их message_id.
+        self.chat_messages: list[dict] = []
+        self._next_message_id = 1000
         self.created_topics: list[str] = []
         self.forwards: list[dict] = []
         self._next_topic_id = 1000
@@ -74,6 +77,12 @@ class FakeGateway:
         self.created_topics.append(title)
         self._next_topic_id += 1
         return self._next_topic_id
+
+    async def send_chat_message(self, chat_id, text, buttons=None):
+        self._next_message_id += 1
+        self.chat_messages.append({"chat_id": chat_id, "text": text, "buttons": buttons,
+                                   "message_id": self._next_message_id})
+        return self._next_message_id
 
     async def send_topic_message(self, topic_id, text, buttons=None):
         self.topic_messages.append({"topic_id": topic_id, "text": text, "buttons": buttons})

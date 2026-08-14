@@ -226,6 +226,27 @@ def cross_chat_summary(acted, notified, failed) -> str | None:
     return _clamp("\n".join(lines))
 
 
+def captcha_prompt(name: str, user_id: int, timeout_s: float) -> str:
+    """Сообщение с кнопкой в самом чате (FR-023). Пишется для человека, а не
+    для админа: он видит его среди обычных сообщений чата."""
+    minutes = int(timeout_s // 60)
+    return _clamp(
+        f"👋 {name}, добро пожаловать!\n"
+        f"Нажмите кнопку ниже, иначе через {minutes} мин бот удалит вас из чата "
+        f"(зайти заново можно по той же ссылке)."
+    )
+
+
+def captcha_kick_notice(user_id: int) -> str:
+    """Уведомление в топик чата: кого и почему выкинули."""
+    return _clamp(f"🚪 Капча не пройдена: id={user_id} удален из чата "
+                  f"(может вернуться по ссылке и пройти заново).")
+
+
+def captcha_cb(chat_id: int, user_id: int) -> str:
+    return f"cap:{chat_id}:{user_id}"
+
+
 def unban_note(admin_name: str) -> str:
     return f"✅ Разбанил: {admin_name}"
 
@@ -300,7 +321,7 @@ def unmute_note(admin_name: str) -> str:
     return f"🔊 Размутил: {admin_name}"
 
 
-_KNOWN = {"unban", "rban", "rign", "unmute"}
+_KNOWN = {"unban", "rban", "rign", "unmute", "cap"}
 _KNOWN_WITH_MSG = {"hban", "hmut"}  # 4-частные: несут message_id
 
 

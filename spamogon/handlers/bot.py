@@ -17,6 +17,7 @@ from aiogram.types import CallbackQuery, ChatMemberUpdated, Message
 from .. import reports
 from ..admin import Admin
 from ..config import Config
+from ..captcha import pass_captcha
 from ..detection.hardfilter import hard_hit
 from ..models import IncomingMessage
 from ..participant import ReportHandler
@@ -161,6 +162,13 @@ async def process_message(
             adder_is_admin=adder_is_admin,
         )
         # дальше обычный путь: это сервисное сообщение, is_service отсечет ниже
+    # FR-023: вошедшим людям - капча (если включена в этом чате). Боты идут
+    # мимо: для них есть алерт о добавлении выше.
+    if chat_registered:
+        for u in (message.new_chat_members or []):
+            if getattr(u, "is_bot", False):
+                continue
+            await pipeline.challenge_captcha(message.chat.id, u.id, u.full_name)
     incoming = _incoming_with_topic(message, storage)
     if is_edit:
         # A-003: пометка едет в отчет - иначе перепроверка правки выглядит
@@ -317,7 +325,7 @@ def build_dispatcher(
 
     _register_admin(admin_router, storage, admin, gateway, config)
     _register_protected(protected_router, bot, storage, pipeline, reporter, config)
-    _register_callbacks(dp, admin)
+    _register_callbacks(dp, admin, storage, gateway)
     _register_membership(dp, storage, config)
 
     dp.include_router(admin_router)
@@ -338,7 +346,7 @@ def _register_membership(dp: Dispatcher, storage: Storage, config: Config) -> No
             storage.remove_pending_chat(chat.id)
 
 
-def _register_callbacks(dp: Dispatcher, admin: Admin) -> None:
+def _register_callbacks(dp: Dispatcher, admin: Admin, storage: Storage, gateway) -> None:
     @dp.callback_query()
     async def on_callback(cb: CallbackQuery):
         parsed = reports.parse_cb(cb.data or "")
@@ -356,6 +364,14 @@ def _register_callbacks(dp: Dispatcher, admin: Admin) -> None:
             await cb.answer("Готово")
             return
         action, chat_id, user_id = parsed
+        if action == "cap":
+            # Капчу проходит только тот, кому она выдана: чужое нажатие - отказ.
+            if cb.from_user.id != user_id:
+                await cb.answer("Это не ваша кнопка")
+                return
+            ok = await pass_captcha(storage, gateway, chat_id, user_id)
+            await cb.answer("Спасибо, добро пожаловать!" if ok else "Капча уже неактуальна")
+            return
         if action == "unmute":
             await admin.unmute_button(chat_id, user_id, who)
             await cb.answer("Готово")
@@ -454,6 +470,17 @@ def _register_admin(router: Router, storage: Storage, admin: Admin, gateway, con
             await gateway.send_topic_message(chat.topic_id, "Использование: /watch on|off")
             return
         await admin.watch(chat.chat_id, arg == "on")
+
+    @router.message(Command("captcha"))
+    async def on_captcha(message: Message, command: CommandObject):
+        chat = chat_for_topic(message)
+        if chat is None:
+            return
+        arg = (command.args or "").strip().lower()
+        if arg not in ("on", "off"):
+            await gateway.send_topic_message(chat.topic_id, "Использование: /captcha on|off")
+            return
+        await admin.captcha(chat.chat_id, on=(arg == "on"))
 
     @router.message(Command("action"))
     async def cmd_action(message: Message, command: CommandObject):

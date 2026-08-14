@@ -161,6 +161,25 @@ class AiogramGateway:
         )
         return res.message_thread_id
 
+    async def send_chat_message(
+        self, chat_id: int, text: str, buttons: list[tuple[str, str]] | None = None
+    ) -> int | None:
+        """Сообщение в защищаемый чат (FR-023, капча). Возвращает message_id,
+        чтобы потом это сообщение убрать - иначе чат зарастает капчами."""
+        markup = None
+        if buttons:
+            markup = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text=label, callback_data=cb)] for label, cb in buttons
+                ]
+            )
+        try:
+            msg = await self._bot.send_message(chat_id=chat_id, text=text, reply_markup=markup)
+            return msg.message_id
+        except TelegramAPIError as e:
+            log.warning("Не удалось отправить капчу в чат %s: %s", chat_id, e)
+            return None
+
     async def send_topic_message(
         self, topic_id: int, text: str, buttons: list[tuple[str, str]] | None = None
     ) -> bool:

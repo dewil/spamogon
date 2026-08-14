@@ -520,3 +520,12 @@ async def test_manual_ban_bans_user_in_other_chats(storage, gw, admin):
     notice = [m for m in gw.topic_messages if m["topic_id"] == 8]
     assert summary and "Соседний" in summary[0]
     assert notice and "Исходный" in notice[0]["text"]
+
+
+async def test_captcha_command_toggles_flag(storage, gw, admin):
+    storage.add_chat(-100, topic_id=7, title="Чат")
+    await admin.captcha(chat_id=-100, on=True)
+    assert storage.get_chat(-100).captcha is True
+    assert "включена" in gw.topic_messages[-1]["text"].lower()
+    await admin.captcha(chat_id=-100, on=False)
+    assert storage.get_chat(-100).captcha is False

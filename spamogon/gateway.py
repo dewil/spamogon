@@ -61,6 +61,12 @@ class TelegramGateway(Protocol):
         """Создать топик в админ-чате, вернуть его message_thread_id (US-001)."""
         ...
 
+    async def send_chat_message(
+        self, chat_id: int, text: str, buttons: list[tuple[str, str]] | None = None
+    ) -> int | None:
+        """Сообщение в САМ защищаемый чат (капча), возвращает message_id."""
+        ...
+
     async def send_topic_message(
         self, topic_id: int, text: str, buttons: list[tuple[str, str]] | None = None
     ) -> None:

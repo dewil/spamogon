@@ -213,3 +213,44 @@ def test_ban_clears_muted_flag(storage):
     storage.set_muted(-100, 556, True)
     assert storage.mark_banned(-100, 556) is True
     assert storage.is_muted(-100, 556) is False
+
+
+# --- капча на входе (FR-023) ------------------------------------------------
+
+
+def test_captcha_flag_defaults_off_and_toggles(storage):
+    storage.add_chat(-100, topic_id=1, title="Чат")
+    assert storage.get_chat(-100).captcha is False
+    storage.set_captcha(-100, True)
+    assert storage.get_chat(-100).captcha is True
+    storage.set_captcha(-100, False)
+    assert storage.get_chat(-100).captcha is False
+
+
+def test_pending_captcha_roundtrip(storage):
+    storage.add_chat(-100, topic_id=1, title="Чат")
+    storage.add_pending_captcha(-100, 555, message_id=42, deadline_ts=1000.0)
+    rows = storage.list_expired_captchas(now=1001.0)
+    assert [(r.chat_id, r.user_id, r.message_id) for r in rows] == [(-100, 555, 42)]
+    # до дедлайна - не выдаем
+    assert storage.list_expired_captchas(now=999.0) == []
+
+
+def test_pending_captcha_cleared(storage):
+    storage.add_chat(-100, topic_id=1, title="Чат")
+    storage.add_pending_captcha(-100, 555, message_id=42, deadline_ts=1000.0)
+    assert storage.has_pending_captcha(-100, 555) is True
+    storage.clear_pending_captcha(-100, 555)
+    assert storage.has_pending_captcha(-100, 555) is False
+    assert storage.list_expired_captchas(now=2000.0) == []
+
+
+def test_pending_captcha_survives_restart(storage_path):
+    # Капча переживает рестарт: иначе новичок остается в муте навсегда.
+    from spamogon.storage import Storage
+
+    s1 = Storage.connect(storage_path)
+    s1.add_chat(-100, topic_id=1, title="Чат")
+    s1.add_pending_captcha(-100, 555, message_id=42, deadline_ts=1000.0)
+    s2 = Storage.connect(storage_path)
+    assert s2.has_pending_captcha(-100, 555) is True

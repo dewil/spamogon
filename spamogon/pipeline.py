@@ -13,6 +13,7 @@ import time
 from collections.abc import Awaitable, Callable
 
 from . import reports
+from .captcha import challenge as captcha_challenge, sweep_expired
 from .crosschat import propagate_ban
 from .config import Config
 from .detection.albums import AlbumTracker
@@ -262,6 +263,21 @@ class Pipeline:
             await self._enforce_mute(msg, chat.topic_id, decision, link)
         else:
             await self._enforce_ban(msg, chat.topic_id, decision, link)
+
+    async def challenge_captcha(self, chat_id: int, user_id: int, name: str) -> None:
+        """FR-023: выдать капчу вошедшему. Сбой не должен ронять обработку."""
+        try:
+            await captcha_challenge(self._storage, self._gw, chat_id, user_id, name,
+                                    clock=self._clock)
+        except Exception:  # noqa: BLE001
+            log.exception("капча: не удалось выдать (chat=%s, user=%s)", chat_id, user_id)
+
+    async def sweep_captchas(self) -> None:
+        """FR-023: добить просроченные капчи (зовется из периодического прохода)."""
+        try:
+            await sweep_expired(self._storage, self._gw, now=self._clock())
+        except Exception:  # noqa: BLE001
+            log.exception("капча: проход по просроченным сорвался")
 
     async def alert_bot_added(
         self, chat_id: int, adder_name: str, adder_id: int, bots, *, adder_is_admin: bool = False
@@ -555,6 +571,7 @@ class Pipeline:
         while True:
             await sleep(interval_s)
             try:
+                await self.sweep_captchas()
                 await self.reconcile_pending_bans(min_age_s=RECONCILE_GRACE_S)
             except asyncio.CancelledError:
                 raise

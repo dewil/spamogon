@@ -9,7 +9,7 @@ from __future__ import annotations
 import sqlite3
 import time
 
-from .models import BanIntent, Chat, User, UserStatus
+from .models import BanIntent, Chat, PendingCaptcha, User, UserStatus
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS chats (
@@ -47,6 +47,14 @@ CREATE TABLE IF NOT EXISTS ban_intents (
     ts         REAL NOT NULL,
     PRIMARY KEY (chat_id, user_id)
 );
+CREATE TABLE IF NOT EXISTS pending_captchas (
+    chat_id     INTEGER NOT NULL,
+    user_id     INTEGER NOT NULL,
+    message_id  INTEGER NOT NULL,
+    deadline_ts REAL    NOT NULL,
+    PRIMARY KEY (chat_id, user_id)
+);
+
 CREATE TABLE IF NOT EXISTS topic_names (
     chat_id  INTEGER NOT NULL,
     topic_id INTEGER NOT NULL,
@@ -83,6 +91,7 @@ class Storage:
             "ALTER TABLE users ADD COLUMN muted INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN username TEXT",
             "ALTER TABLE chats ADD COLUMN action TEXT NOT NULL DEFAULT 'ban'",
+            "ALTER TABLE chats ADD COLUMN captcha INTEGER NOT NULL DEFAULT 0",
         ):
             try:
                 conn.execute(ddl)
@@ -131,6 +140,43 @@ class Storage:
         self._conn.execute("DELETE FROM chats WHERE chat_id=?", (chat_id,))
         self._conn.execute("DELETE FROM topic_names WHERE chat_id=?", (chat_id,))
         self._conn.commit()
+
+    def set_captcha(self, chat_id: int, on: bool) -> None:
+        self._conn.execute(
+            "UPDATE chats SET captcha=? WHERE chat_id=?", (1 if on else 0, chat_id)
+        )
+        self._conn.commit()
+
+    def add_pending_captcha(self, chat_id: int, user_id: int, message_id: int,
+                            deadline_ts: float) -> None:
+        """Записать ожидание капчи. Durable: рестарт не должен оставлять
+        новичка в муте навсегда - недожатые капчи добивает reconcile."""
+        self._conn.execute(
+            "INSERT OR REPLACE INTO pending_captchas (chat_id, user_id, message_id, deadline_ts) "
+            "VALUES (?, ?, ?, ?)",
+            (chat_id, user_id, message_id, deadline_ts),
+        )
+        self._conn.commit()
+
+    def has_pending_captcha(self, chat_id: int, user_id: int) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM pending_captchas WHERE chat_id=? AND user_id=?", (chat_id, user_id)
+        ).fetchone()
+        return row is not None
+
+    def clear_pending_captcha(self, chat_id: int, user_id: int) -> None:
+        self._conn.execute(
+            "DELETE FROM pending_captchas WHERE chat_id=? AND user_id=?", (chat_id, user_id)
+        )
+        self._conn.commit()
+
+    def list_expired_captchas(self, now: float) -> list[PendingCaptcha]:
+        rows = self._conn.execute(
+            "SELECT chat_id, user_id, message_id, deadline_ts FROM pending_captchas "
+            "WHERE deadline_ts <= ?", (now,)
+        ).fetchall()
+        return [PendingCaptcha(r["chat_id"], r["user_id"], r["message_id"], r["deadline_ts"])
+                for r in rows]
 
     def set_watch(self, chat_id: int, on: bool) -> None:
         self._conn.execute(
@@ -484,6 +530,7 @@ def _chat(row: sqlite3.Row | None) -> Chat | None:
         watch=bool(row["watch"]),
         llm_prompt=row["llm_prompt"],
         action=row["action"] if "action" in row.keys() else "ban",
+        captcha=bool(row["captcha"]) if "captcha" in row.keys() else False,
     )
 
 

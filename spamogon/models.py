@@ -25,6 +25,9 @@ class Chat:
     llm_prompt: str | None = None
     # Действие на спам новичка: "ban" (дефолт) или "mute" (мягкий режим).
     action: str = "ban"
+    # FR-023: капча на входе. По умолчанию выключена - она трогает ВСЕХ новых
+    # участников, а не подозрительных, поэтому включается точечно.
+    captcha: bool = False
 
 
 @dataclass(frozen=True)
@@ -60,6 +63,16 @@ class IncomingMessage:
     is_edit: bool = False
     # Имя топика форум-чата, если сообщение в топике и имя известно из кэша.
     topic_name: str | None = None
+
+
+@dataclass(frozen=True)
+class PendingCaptcha:
+    """Новичок, которому выдана капча: ждем нажатия до дедлайна (FR-023)."""
+
+    chat_id: int
+    user_id: int
+    message_id: int
+    deadline_ts: float
 
 
 @dataclass(frozen=True)

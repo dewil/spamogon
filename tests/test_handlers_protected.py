@@ -438,3 +438,36 @@ async def test_new_message_report_has_no_edit_marker(storage, chat):
     pipe = _pipe(storage, gw, spam("реклама услуг"))
     await process_message(_msg(text="уборка за 1000"), bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
     assert "после правки" not in gw.reports[0]["text"].lower()
+
+
+# --- FR-023: капча на входе ---------------------------------------------------
+
+
+async def test_human_join_triggers_captcha(storage, chat):
+    # Человек вошел в чат с включенной капчей - мут и кнопка в самом чате.
+    storage.set_captcha(-100, True)
+    gw = FakeGateway()
+    pipe = _pipe(storage, gw, ham())
+    m = _msg(text=None, new_chat_members=[_user(uid=902, name="Новичок", is_bot=False)])
+    await process_message(m, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
+    assert (-100, 902) in gw.muted
+    assert gw.chat_messages and gw.chat_messages[-1]["chat_id"] == -100
+    assert storage.has_pending_captcha(-100, 902) is True
+
+
+async def test_bot_join_does_not_get_captcha(storage, chat):
+    # Боту капча не нужна - для него есть алерт о добавлении (FR-016).
+    storage.set_captcha(-100, True)
+    gw = FakeGateway()
+    pipe = _pipe(storage, gw, ham())
+    m = _msg(text=None, new_chat_members=[_user(uid=900, username="x_bot", is_bot=True)])
+    await process_message(m, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
+    assert gw.muted == [] and storage.has_pending_captcha(-100, 900) is False
+
+
+async def test_join_without_captcha_flag_is_untouched(storage, chat):
+    gw = FakeGateway()
+    pipe = _pipe(storage, gw, ham())
+    m = _msg(text=None, new_chat_members=[_user(uid=902, is_bot=False)])
+    await process_message(m, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
+    assert gw.muted == [] and gw.chat_messages == []

@@ -38,6 +38,7 @@ HELP_TEXT = (
     "В топике конкретного чата:\n"
     "/watch on|off - обучение / боевой режим\n"
     "/action ban|mute - что делать со спамом новичка: бан или мут (мягче)\n"
+    "/captcha on|off - капча на входе: кнопка \"Подтвердить\", иначе кик\n"
     "/stats - статистика по чату\n"
     "/setprompt <текст> - доп. инструкция LLM для этого чата\n"
     "/prompt - показать текущий промпт\n"
@@ -318,6 +319,17 @@ class Admin:
             f"🚫 {admin_name} пометил пропущенный спам и забанил id={user_id}.",
             message_id,
         )
+
+    async def captcha(self, chat_id: int, on: bool) -> None:
+        """FR-023: включить/выключить капчу на входе в этом чате."""
+        chat = self._storage.get_chat(chat_id)
+        if chat is None:
+            return
+        self._storage.set_captcha(chat_id, on)
+        state = "включена" if on else "выключена"
+        extra = (" Новые участники будут молчать до нажатия кнопки; "
+                 "не нажал за 5 мин - кик с правом вернуться.") if on else ""
+        await self._gw.send_topic_message(chat.topic_id, f"Капча на входе {state}.{extra}")
 
     async def unban(self, chat_id: int, user_id: int, admin_name: str) -> None:
         """Ручной разбан (FR-008 /unban): снять бан + approve."""
