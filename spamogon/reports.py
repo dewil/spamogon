@@ -17,6 +17,9 @@ _EDIT_NOTE = "✏️ после правки сообщения"
 # C-003: цитата обрезается, чтобы отчёт с заголовками влезал в лимит sendMessage
 # (4096). Оставляем запас под заголовки/кнопки.
 MAX_QUOTE_LEN = 3000
+# Сколько цитируемого (чужого) сообщения показываем в отчете: нужен лишь
+# ориентир, о чем шла речь.
+MAX_REPLY_CTX_LEN = 150
 
 # C-003: жёсткий предел Telegram на текст sendMessage. Даже после обрезки цитаты
 # заголовки + разметка цитаты («> » на строку) могут перевалить лимит, поэтому
@@ -74,6 +77,19 @@ def _quote(text: str) -> str:
     return "\n".join("> " + line for line in body.splitlines())
 
 
+def _reply_line(msg: IncomingMessage) -> str | None:
+    """Строка контекста ответа (FR-025): без нее короткая реплика в отчете
+    выглядит бессмысленной, и разбор ложняка упирается в поход в чат."""
+    if not msg.is_reply:
+        return None
+    quoted = (msg.reply_to_text or "").strip()
+    if not quoted:
+        return "В ответ на: <сообщение без текста>"
+    if len(quoted) > MAX_REPLY_CTX_LEN:
+        quoted = quoted[:MAX_REPLY_CTX_LEN] + " […]"
+    return "В ответ на: " + " ".join(quoted.splitlines())
+
+
 def ban_report(msg: IncomingMessage, layer: str, reason: str, watch: bool,
                link_message_id: int | None = None) -> str:
     label = _LAYER_LABEL.get(layer, layer.upper())
@@ -84,6 +100,7 @@ def ban_report(msg: IncomingMessage, layer: str, reason: str, watch: bool,
         f"Причина: {reason}",
         _link_line(msg, link_message_id),
         _EDIT_NOTE if msg.is_edit else None,
+        _reply_line(msg),
         "Сообщение:",
         _quote(msg.text),
     ]
@@ -151,6 +168,7 @@ def mute_action_report(msg: IncomingMessage, layer: str, reason: str,
         f"Причина: {reason}",
         _link_line(msg, link_message_id),
         _EDIT_NOTE if msg.is_edit else None,
+        _reply_line(msg),
         "Сообщение:",
         _quote(msg.text),
     ]

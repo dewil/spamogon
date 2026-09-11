@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from spamogon.config import Config
-from spamogon.handlers.bot import process_message
+from spamogon.handlers.bot import process_message, to_incoming
 from spamogon.models import UserStatus
 from spamogon.pipeline import Pipeline
 from tests.fakes import FakeGateway, cas_result, ham, spam
@@ -471,3 +471,26 @@ async def test_join_without_captcha_flag_is_untouched(storage, chat):
     m = _msg(text=None, new_chat_members=[_user(uid=902, is_bot=False)])
     await process_message(m, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
     assert gw.muted == [] and gw.chat_messages == []
+
+
+def test_to_incoming_carries_reply_context():
+    # FR-025: текст цитируемого сообщения попадает в доменную модель.
+    m = _msg(text="Беру)")
+    m.reply_to_message = SimpleNamespace(
+        text="Продам ssd 1tb", caption=None, forum_topic_created=None
+    )
+    inc = to_incoming(m)
+    assert inc.is_reply is True
+    assert inc.reply_to_text == "Продам ssd 1tb"
+
+
+def test_topic_root_reply_is_not_a_reply():
+    # Первое сообщение в топике несет reply на корень треда - это не ответ
+    # участнику, и контекстом для LLM быть не может.
+    m = _msg(text="привет", message_thread_id=55, is_topic_message=True)
+    m.reply_to_message = SimpleNamespace(
+        text=None, caption=None, forum_topic_created=SimpleNamespace(name="Помощь")
+    )
+    inc = to_incoming(m)
+    assert inc.is_reply is False
+    assert inc.reply_to_text is None

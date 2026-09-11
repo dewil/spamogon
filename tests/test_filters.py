@@ -52,3 +52,16 @@ def test_author_name_goes_into_signals():
     # display name бота = рекламный текст), поэтому имя едет в сигналы LLM.
     s = extract_signals(msg(text="привет", author_name="小额洗米有收款码就可以做"), [])
     assert s.author_name == "小额洗米有收款码就可以做"
+
+
+def test_reply_context_passed_into_signals():
+    # FR-025: факт ответа и текст цитируемого сообщения - контекст для LLM.
+    s = extract_signals(msg(text="Беру)", is_reply=True, reply_to_text="Продам ssd 1tb"), [])
+    assert s.is_reply is True
+    assert s.reply_to_text == "Продам ssd 1tb"
+
+
+def test_no_reply_leaves_context_empty():
+    s = extract_signals(msg(text="привет"), [])
+    assert s.is_reply is False
+    assert s.reply_to_text is None

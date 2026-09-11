@@ -35,4 +35,6 @@ def extract_signals(msg: IncomingMessage, stopwords: list[str]) -> Signals:
         forwarded_from_channel=msg.is_forward_from_channel,
         topic_name=msg.topic_name,
         author_name=msg.author_name or None,
+        is_reply=msg.is_reply,
+        reply_to_text=msg.reply_to_text or None,
     )

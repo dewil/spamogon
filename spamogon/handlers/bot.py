@@ -50,6 +50,13 @@ def to_incoming(m: Message) -> IncomingMessage:
         or getattr(m, "general_forum_topic_unhidden", None)
     )
     has_media = any(getattr(m, attr, None) for attr in _MEDIA_ATTRS)
+    # FR-025: reply на корень треда в форум-чате несет forum_topic_created и
+    # ответом участнику не является - иначе имя топика поехало бы в контекст
+    # как чужая реплика.
+    reply = getattr(m, "reply_to_message", None)
+    if reply is not None and getattr(reply, "forum_topic_created", None) is not None:
+        reply = None
+    reply_text = (getattr(reply, "text", None) or getattr(reply, "caption", None) or "") if reply else ""
     u = m.from_user
     return IncomingMessage(
         chat_id=m.chat.id,
@@ -63,6 +70,8 @@ def to_incoming(m: Message) -> IncomingMessage:
         author_username=u.username if u else None,
         is_bot=bool(u.is_bot) if u else False,
         media_group_id=getattr(m, "media_group_id", None),
+        is_reply=reply is not None,
+        reply_to_text=reply_text or None,
     )
 
 

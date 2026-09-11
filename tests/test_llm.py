@@ -337,3 +337,113 @@ async def test_no_fallback_configured_keeps_old_behavior():
     res = await classify("текст", Signals(), "", client=Client(), model="free",
                          token="t", base_url="http://llm", sleep=_no_sleep)
     assert used == ["free", "free", "free"] and res is None
+
+
+# --- FR-025: контекст ответа (reply) ----------------------------------------
+
+
+def test_reply_context_passed_to_llm_as_data():
+    # Короткая реплика в ответ ("Беру)") без контекста читается моделью как
+    # бессмысленный флуд - ложняк 2026-09-11. Цитируемое сообщение едет в
+    # user-часть данными (его автор - не мы, доверять ему нельзя).
+    from spamogon.detection.llm import _build_messages
+    from spamogon.models import Signals
+
+    messages = _build_messages(
+        "Беру)", Signals(is_reply=True, reply_to_text="Продам ssd 1tb, 3000 р"), ""
+    )
+    system = messages[0]["content"]
+    user = messages[1]["content"]
+    assert "Продам ssd 1tb, 3000 р" in user
+    assert "Продам ssd" not in system
+
+
+def test_reply_context_is_truncated():
+    from spamogon.detection.llm import REPLY_CTX_LEN, _build_messages
+    from spamogon.models import Signals
+
+    long = "ы" * (REPLY_CTX_LEN + 500)
+    user = _build_messages("+", Signals(is_reply=True, reply_to_text=long), "")[1]["content"]
+    assert "ы" * REPLY_CTX_LEN in user
+    assert "ы" * (REPLY_CTX_LEN + 1) not in user
+
+
+def test_reply_without_text_still_marked_as_reply():
+    # Ответ на фото без подписи: текста цитаты нет, но сам факт ответа важен.
+    from spamogon.detection.llm import _build_messages
+    from spamogon.models import Signals
+
+    user = _build_messages("Беру)", Signals(is_reply=True), "")[1]["content"]
+    assert "ответ" in user.lower()
+
+
+def test_system_prompt_allows_short_replies():
+    # Системный промпт прямо говорит, что короткая реплика в диалоге - не спам.
+    from spamogon.detection.llm import _SYSTEM_BASE
+
+    assert "реплик" in _SYSTEM_BASE.lower()
+
+
+# --- FR-005: снятая с раздачи модель (404) ----------------------------------
+
+
+async def test_model_not_found_switches_model_without_retry_or_pause():
+    # 404 "нет такой модели" повтором не лечится: 11.09.2026 бесплатная
+    # gpt-oss-20b была снята с OpenRouter, и каждое сообщение новичка ждало две
+    # безнадёжные попытки плюс 4 секунды пауз, прежде чем дойти до запасной.
+    import httpx
+
+    from spamogon.detection.llm import classify
+    from spamogon.models import Signals
+
+    calls: list[str] = []
+    slept: list[float] = []
+
+    def handler(request):
+        import json
+
+        model = json.loads(request.content)["model"]
+        calls.append(model)
+        if model == "dead:free":
+            return httpx.Response(404, json={"error": {"message": "No endpoints found"}})
+        return httpx.Response(200, json=completion('{"verdict": "ham", "reason": "ok"}'))
+
+    async def fake_sleep(s):
+        slept.append(s)
+
+    async with client_returning(handler) as c:
+        v = await classify(
+            "привет", Signals(), "", client=c, model="dead:free", token="t",
+            base_url="http://llm", retries=2, fallback_models=["paid"], sleep=fake_sleep,
+        )
+
+    assert v is not None and v.is_spam is False
+    assert calls == ["dead:free", "paid"]  # мёртвую модель второй раз не дёргаем
+    assert slept == []  # и не ждём между попытками: ждать тут нечего
+
+
+async def test_all_models_not_found_returns_none():
+    import httpx
+
+    from spamogon.detection.llm import classify
+    from spamogon.models import Signals
+
+    calls: list[str] = []
+
+    def handler(request):
+        import json
+
+        calls.append(json.loads(request.content)["model"])
+        return httpx.Response(404, json={"error": {"message": "No endpoints found"}})
+
+    async def fake_sleep(s):
+        raise AssertionError("паузы между мёртвыми моделями не нужны")
+
+    async with client_returning(handler) as c:
+        v = await classify(
+            "привет", Signals(), "", client=c, model="dead:free", token="t",
+            base_url="http://llm", retries=2, fallback_models=["also-dead"], sleep=fake_sleep,
+        )
+
+    assert v is None
+    assert calls == ["dead:free", "also-dead"]

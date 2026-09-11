@@ -63,6 +63,10 @@ class IncomingMessage:
     is_edit: bool = False
     # Имя топика форум-чата, если сообщение в топике и имя известно из кэша.
     topic_name: str | None = None
+    # FR-025: это ответ (reply) на чужое сообщение, и текст того сообщения.
+    # Без контекста короткая реплика ("Беру)", "+") читается LLM как флуд.
+    is_reply: bool = False
+    reply_to_text: str | None = None
 
 
 @dataclass(frozen=True)
@@ -120,3 +124,7 @@ class Signals:
     # FR-019: имя профиля автора - тоже недоверенные ДАННЫЕ. Спам-питч часто
     # написан прямо в display name (инцидент 2026-07-24).
     author_name: str | None = None
+    # FR-025: контекст ответа - факт реплая и текст цитируемого сообщения
+    # (чужой текст, поэтому тоже недоверенные ДАННЫЕ).
+    is_reply: bool = False
+    reply_to_text: str | None = None

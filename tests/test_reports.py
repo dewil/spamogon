@@ -160,3 +160,15 @@ def test_veteran_and_flood_alerts_carry_link():
     msg = m(chat_id=-1001451438097, message_id=77)
     assert "https://t.me/c/1451438097/77" in reports.veteran_alert(msg, "казино")
     assert "https://t.me/c/1451438097/70" in reports.flood_alert(msg, "3 копии", link_message_id=70)
+
+
+def test_ban_report_shows_reply_context():
+    # FR-025: в отчете видно, на что отвечал автор - иначе короткая реплика
+    # выглядит бессмысленной и у разбора ложняка нет опоры.
+    text = reports.ban_report(
+        m(text="Беру)", is_reply=True, reply_to_text="Продам ssd 1tb"),
+        "llm",
+        "флуд",
+        watch=True,
+    )
+    assert "Продам ssd 1tb" in text
