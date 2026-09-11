@@ -172,3 +172,27 @@ def test_ban_report_shows_reply_context():
         watch=True,
     )
     assert "Продам ssd 1tb" in text
+
+
+def test_ban_report_keeps_reply_context_when_reason_is_huge():
+    # codex-compliance: _clamp режет отчет С КОНЦА, а причина стоит выше
+    # контекста ответа и цитаты - неограниченная причина от LLM вытесняла бы их
+    # из отчета целиком.
+    text = reports.ban_report(
+        m(text="Беру)", is_reply=True, reply_to_text="Продам ssd 1tb"),
+        "llm",
+        "очень длинная причина " * 300,
+        watch=True,
+    )
+    assert "В ответ на: Продам ssd 1tb" in text
+    assert "купи казино" not in text  # цитата та, что передали
+    assert "Беру)" in text
+    assert len(text) <= reports.TELEGRAM_MAX_MESSAGE
+
+
+def test_reply_context_in_report_is_truncated():
+    text = reports.ban_report(
+        m(text="+", is_reply=True, reply_to_text="я" * 400), "llm", "флуд", watch=True
+    )
+    assert "я" * reports.MAX_REPLY_CTX_LEN + " […]" in text
+    assert "я" * (reports.MAX_REPLY_CTX_LEN + 1) not in text

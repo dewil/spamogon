@@ -20,6 +20,10 @@ MAX_QUOTE_LEN = 3000
 # Сколько цитируемого (чужого) сообщения показываем в отчете: нужен лишь
 # ориентир, о чем шла речь.
 MAX_REPLY_CTX_LEN = 150
+# Причину пишет LLM, длина у нее ничем не ограничена, а в отчете она стоит ВЫШЕ
+# контекста ответа и цитаты - при обрезке по лимиту Telegram (с конца) длинная
+# причина вытесняла их целиком. Одна фраза в 300 знаков укладывается.
+MAX_REASON_LEN = 300
 
 # C-003: жёсткий предел Telegram на текст sendMessage. Даже после обрезки цитаты
 # заголовки + разметка цитаты («> » на строку) могут перевалить лимит, поэтому
@@ -77,6 +81,14 @@ def _quote(text: str) -> str:
     return "\n".join("> " + line for line in body.splitlines())
 
 
+def _reason(reason: str) -> str:
+    """Причина вердикта, укороченная до нормы (см. MAX_REASON_LEN)."""
+    text = (reason or "").strip()
+    if len(text) > MAX_REASON_LEN:
+        return text[:MAX_REASON_LEN] + " […]"
+    return text
+
+
 def _reply_line(msg: IncomingMessage) -> str | None:
     """Строка контекста ответа (FR-025): без нее короткая реплика в отчете
     выглядит бессмысленной, и разбор ложняка упирается в поход в чат."""
@@ -97,7 +109,7 @@ def ban_report(msg: IncomingMessage, layer: str, reason: str, watch: bool,
     lines = [
         f"{head} [{label}]",
         f"Пользователь: {_identity(msg)}",
-        f"Причина: {reason}",
+        f"Причина: {_reason(reason)}",
         _link_line(msg, link_message_id),
         _EDIT_NOTE if msg.is_edit else None,
         _reply_line(msg),
@@ -121,7 +133,7 @@ def reconcile_ban_report(intent: BanIntent) -> str:
     lines = [
         "🚫 Бан завершён после рестарта",
         f"Пользователь: id={intent.user_id}",
-        f"Причина: {intent.reason or '-'} [{label}]",
+        f"Причина: {_reason(intent.reason) or '-'} [{label}]",
     ]
     return _clamp("\n".join(lines))
 
@@ -165,7 +177,7 @@ def mute_action_report(msg: IncomingMessage, layer: str, reason: str,
     lines = [
         f"🔇 Мут [{label}]",
         f"Пользователь: {_identity(msg)}",
-        f"Причина: {reason}",
+        f"Причина: {_reason(reason)}",
         _link_line(msg, link_message_id),
         _EDIT_NOTE if msg.is_edit else None,
         _reply_line(msg),
@@ -260,7 +272,7 @@ def quarantine_vouched_notice(user_id: int, voucher_id: int) -> str:
 
 def quarantine_expired_notice(user_id: int, reason: str) -> str:
     return _clamp(f"🗑 Карантин истек: за сообщение id={user_id} никто не вступился, "
-                  f"удалено. Причина подозрения: {reason}.")
+                  f"удалено. Причина подозрения: {_reason(reason)}.")
 
 
 def quarantine_failed_notice(user_id: int, message_id: int) -> str:

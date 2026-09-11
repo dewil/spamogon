@@ -63,6 +63,8 @@ async def test_help_lists_capabilities_and_commands(storage, gw, admin):
     for cmd in ("/addchat", "/chats", "/watch", "/stats", "/setprompt", "/report"):
         assert cmd in text
     assert "обучени" in text.lower()  # объясняет режим обучения
+    # справка - краткая, поэтому обязана вести к полному руководству
+    assert "docs/commands.md" in text
 
 
 async def test_addchat_mapping_survives_restart(storage, gw, admin):

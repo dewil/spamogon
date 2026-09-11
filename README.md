@@ -65,6 +65,8 @@ cp .env.example .env   # заполнить BOT_TOKEN, ADMIN_CHAT_ID, OWNER_ID, 
 
 ## Команды
 
+Кратко - ниже; подробное руководство с правами, ошибками и взаимодействием режимов - [docs/commands.md](docs/commands.md).
+
 В топике чата (доступны участникам админ-чата): `/watch on|off`, `/captcha on|off`, `/action
 ban|mute`, `/setprompt <текст>`, `/prompt`, `/stopwords add|del|list <фраза>`,
 `/ban`, `/unban`, `/unmute`, `/approve`, `/spam` (reply на форвард), `/stats`.

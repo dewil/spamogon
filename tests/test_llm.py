@@ -447,3 +447,59 @@ async def test_all_models_not_found_returns_none():
 
     assert v is None
     assert calls == ["dead:free", "also-dead"]
+
+
+async def test_http_400_also_marks_model_as_unusable():
+    # 400 от провайдера - "модель не принимает такой запрос" (например, нет
+    # поддержки response_format): повтор на ней так же бессмыслен, как при 404.
+    import httpx
+
+    from spamogon.detection.llm import classify
+    from spamogon.models import Signals
+
+    calls: list[str] = []
+
+    def handler(request):
+        import json
+
+        model = json.loads(request.content)["model"]
+        calls.append(model)
+        if model == "picky":
+            return httpx.Response(400, json={"error": {"message": "unsupported"}})
+        return httpx.Response(200, json=completion('{"verdict": "ham", "reason": "ok"}'))
+
+    async def fake_sleep(s):
+        raise AssertionError("паузы тут не нужны")
+
+    async with client_returning(handler) as c:
+        v = await classify(
+            "привет", Signals(), "", client=c, model="picky", token="t",
+            base_url="http://llm", retries=2, fallback_models=["ok-model"], sleep=fake_sleep,
+        )
+
+    assert v is not None and v.is_spam is False
+    assert calls == ["picky", "ok-model"]
+
+
+async def test_dead_model_without_fallback_is_called_once():
+    # Запасных нет: единственная попытка все равно делается (шанс получить
+    # вердикт не теряется), а две оставшиеся позиции пропускаются.
+    import httpx
+
+    from spamogon.detection.llm import classify
+    from spamogon.models import Signals
+
+    calls: list[str] = []
+
+    def handler(request):
+        calls.append("x")
+        return httpx.Response(404, json={"error": {"message": "No endpoints found"}})
+
+    async with client_returning(handler) as c:
+        v = await classify(
+            "привет", Signals(), "", client=c, model="dead:free", token="t",
+            base_url="http://llm", retries=2,
+        )
+
+    assert v is None
+    assert calls == ["x"]
