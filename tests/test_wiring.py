@@ -235,3 +235,84 @@ def test_build_dispatcher_assembles(storage, bot):
     )
     assert isinstance(dp, Dispatcher)
     assert len(dp.sub_routers) == 2
+
+
+async def test_ban_in_topic_applies_to_linked_chat_via_real_router(storage):
+    """US-008: команда, отправленная в топик, действует на привязанный чат.
+
+    Прогон через настоящий Dispatcher: маршрут "топик -> chat_id" живет в
+    хендлере, и подмена его прямым вызовом Admin эту связь не проверяет.
+    """
+    import datetime
+
+    from aiogram.types import Chat, Message, MessageOriginUser, Update
+    from aiogram.types import User as TgUser
+
+    storage.add_chat(chat_id=-100, topic_id=77, title="Чат")
+    gw = FakeGateway()
+    bot = Bot(FAKE_TOKEN)
+    admin = Admin(storage, gw, CFG)
+    pipeline = Pipeline(storage=storage, gateway=gw, config=CFG,
+                        cas_check=cas_result(False), llm_classify=ham())
+    reporter = ReportHandler(storage=storage, gateway=gw)
+    dp = build_dispatcher(bot=bot, storage=storage, gateway=gw, config=CFG,
+                          pipeline=pipeline, admin=admin, reporter=reporter)
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    spammer = TgUser(id=777, is_bot=False, first_name="Спамер")
+    reply = Message(
+        message_id=41, date=now, chat=Chat(id=CFG.admin_chat_id, type="supergroup"),
+        from_user=TgUser(id=1, is_bot=False, first_name="dwl"), text="форвард спама",
+        forward_origin=MessageOriginUser(type="user", date=now, sender_user=spammer),
+    )
+    command = Message(
+        message_id=42, date=now, chat=Chat(id=CFG.admin_chat_id, type="supergroup"),
+        from_user=TgUser(id=1, is_bot=False, first_name="dwl"),
+        message_thread_id=77, text="/ban", reply_to_message=reply,
+    )
+
+    await dp.feed_update(bot, Update(update_id=1, message=command))
+    await bot.session.close()
+
+    assert gw.banned == [(-100, 777)]  # чат взят из привязки топика, цель - из форварда
+
+
+async def test_spam_on_user_forward_bans_author_and_warns_about_manual_delete(storage):
+    """US-008: /spam ответом на форвард от пользователя банит автора оригинала.
+
+    id исходного сообщения Telegram в таком форварде не отдает, поэтому бот
+    предупреждает, что удалять надо руками, - и все равно банит.
+    """
+    import datetime
+
+    from aiogram.types import Chat, Message, MessageOriginUser, Update
+    from aiogram.types import User as TgUser
+
+    storage.add_chat(chat_id=-100, topic_id=77, title="Чат")
+    gw = FakeGateway()
+    bot = Bot(FAKE_TOKEN)
+    admin = Admin(storage, gw, CFG)
+    pipeline = Pipeline(storage=storage, gateway=gw, config=CFG,
+                        cas_check=cas_result(False), llm_classify=ham())
+    reporter = ReportHandler(storage=storage, gateway=gw)
+    dp = build_dispatcher(bot=bot, storage=storage, gateway=gw, config=CFG,
+                          pipeline=pipeline, admin=admin, reporter=reporter)
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    spammer = TgUser(id=778, is_bot=False, first_name="Спамер")
+    reply = Message(
+        message_id=51, date=now, chat=Chat(id=CFG.admin_chat_id, type="supergroup"),
+        from_user=TgUser(id=1, is_bot=False, first_name="dwl"), text="казино тут",
+        forward_origin=MessageOriginUser(type="user", date=now, sender_user=spammer),
+    )
+    command = Message(
+        message_id=52, date=now, chat=Chat(id=CFG.admin_chat_id, type="supergroup"),
+        from_user=TgUser(id=1, is_bot=False, first_name="dwl"),
+        message_thread_id=77, text="/spam", reply_to_message=reply,
+    )
+
+    await dp.feed_update(bot, Update(update_id=2, message=command))
+    await bot.session.close()
+
+    assert gw.banned == [(-100, 778)]
+    assert any("вручную" in m["text"].lower() for m in gw.topic_messages)

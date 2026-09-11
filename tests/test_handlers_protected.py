@@ -494,3 +494,16 @@ def test_topic_root_reply_is_not_a_reply():
     inc = to_incoming(m)
     assert inc.is_reply is False
     assert inc.reply_to_text is None
+
+
+async def test_owner_message_is_not_checked(storage):
+    # US-004: владелец не проходит лесенку - даже если LLM скажет "спам".
+    storage.add_chat(chat_id=-100, topic_id=7, title="Чат")
+    gw = FakeGateway()
+    pipe = _pipe(storage, gw, llm=spam())
+    m = _msg(from_user=_user(uid=CFG.owner_id), text="что угодно")
+
+    await process_message(m, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
+
+    assert gw.banned == [] and gw.deleted == [] and gw.reports == []
+    assert storage.get_or_create_user(-100, CFG.owner_id).msg_count == 0

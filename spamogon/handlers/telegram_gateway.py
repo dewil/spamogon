@@ -133,6 +133,28 @@ class AiogramGateway:
             return None
         return member.status
 
+    async def missing_bot_rights(self, chat_id: int) -> list[str] | None:
+        """Чего боту не хватает в чате, чтобы модерировать (US-001).
+
+        Пустой список - прав достаточно. None - спросить не удалось: это НЕ то
+        же самое, что "прав нет", и решение принимает вызывающий, а не мы за
+        него (иначе временный отказ Telegram читался бы как отсутствие прав).
+        """
+        try:
+            me = await self._bot.get_me()
+            member = await self._bot.get_chat_member(chat_id, me.id)
+        except TelegramAPIError as e:
+            log.warning("Не удалось проверить права бота в чате %s: %s", chat_id, e)
+            return None
+        if getattr(member, "status", None) != "administrator":
+            return ["права администратора"]
+        missing = []
+        if not getattr(member, "can_delete_messages", False):
+            missing.append("удаление сообщений")
+        if not getattr(member, "can_restrict_members", False):
+            missing.append("бан участников")
+        return missing
+
     async def send_report(
         self, topic_id: int, text: str, unban_target: tuple[int, int] | None = None
     ) -> bool:

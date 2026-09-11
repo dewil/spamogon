@@ -94,3 +94,55 @@ async def test_send_topic_message_swallows_send_error():
 
 async def _noop_sleep(_):
     pass
+
+
+# --- US-001: проверка прав бота в защищаемом чате ---------------------------
+
+
+class _RightsBot:
+    """Дубль Bot: отдает членство самого бота в чате."""
+
+    def __init__(self, member=None, raises=None):
+        self.member = member
+        self.raises = raises
+        self.asked: list[tuple[int, int]] = []
+
+    async def get_me(self):
+        return type("Me", (), {"id": 42})()
+
+    async def get_chat_member(self, chat_id, user_id):
+        self.asked.append((chat_id, user_id))
+        if self.raises is not None:
+            raise self.raises
+        return self.member
+
+
+def _member(status, **rights):
+    return type("Member", (), {"status": status, **rights})()
+
+
+async def test_missing_rights_empty_when_bot_is_admin_with_rights():
+    bot = _RightsBot(_member("administrator", can_delete_messages=True, can_restrict_members=True))
+    gw = AiogramGateway(bot, admin_chat_id=-1, sleep=_noop_sleep)
+    assert await gw.missing_bot_rights(-100) == []
+    assert bot.asked == [(-100, 42)]  # спрашиваем именно про себя
+
+
+async def test_missing_rights_reports_not_admin():
+    bot = _RightsBot(_member("member"))
+    gw = AiogramGateway(bot, admin_chat_id=-1, sleep=_noop_sleep)
+    assert await gw.missing_bot_rights(-100) == ["права администратора"]
+
+
+async def test_missing_rights_lists_each_missing_permission():
+    bot = _RightsBot(_member("administrator", can_delete_messages=False, can_restrict_members=False))
+    gw = AiogramGateway(bot, admin_chat_id=-1, sleep=_noop_sleep)
+    assert await gw.missing_bot_rights(-100) == ["удаление сообщений", "бан участников"]
+
+
+async def test_missing_rights_none_when_api_fails():
+    # Отличать "прав нет" от "не удалось спросить": во втором случае решение
+    # принимает вызывающий, а не мы за него.
+    bot = _RightsBot(raises=_forbidden())
+    gw = AiogramGateway(bot, admin_chat_id=-1, sleep=_noop_sleep)
+    assert await gw.missing_bot_rights(-100) is None

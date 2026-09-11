@@ -32,6 +32,9 @@ class FakeGateway:
         self.chat_messages: list[dict] = []
         self._next_message_id = 1000
         self.created_topics: list[str] = []
+        # US-001: чего не хватает боту в чате. По умолчанию прав достаточно;
+        # None - проверить не удалось (ошибка Telegram).
+        self.bot_rights_missing: dict[int, list[str] | None] = {}
         self.forwards: list[dict] = []
         self._next_topic_id = 1000
 
@@ -72,6 +75,9 @@ class FakeGateway:
             {"topic_id": topic_id, "from_chat_id": from_chat_id, "message_id": message_id}
         )
         return self.forward_ok
+
+    async def missing_bot_rights(self, chat_id):
+        return self.bot_rights_missing.get(chat_id, [])
 
     async def create_topic(self, title):
         self.created_topics.append(title)

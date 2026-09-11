@@ -45,6 +45,14 @@ class TelegramGateway(Protocol):
         """Native-статус участника ("member"/"kicked"/...); None при ошибке."""
         ...
 
+    async def missing_bot_rights(self, chat_id: int) -> list[str] | None:
+        """Чего боту не хватает в чате для модерации (US-001).
+
+        Пустой список - прав достаточно; None - проверить не удалось (это не
+        равно "прав нет", см. AiogramGateway).
+        """
+        ...
+
     async def send_report(
         self, topic_id: int, text: str, unban_target: tuple[int, int] | None = None
     ) -> bool:

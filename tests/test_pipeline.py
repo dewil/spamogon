@@ -986,3 +986,37 @@ async def test_quarantine_mode_in_watch_only_reports(storage, chat):
     pipe = make(storage, gw, llm=spam("реклама"))
     await pipe.handle(msg(text="реклама услуг", message_id=42), is_privileged=False)
     assert gw.chat_messages == [] and len(gw.reports) == 1
+
+
+# --- US-004, US-006: per-chat промпт доезжает до LLM -------------------------
+
+
+async def test_chat_prompt_from_db_reaches_llm(storage, chat):
+    seen = {}
+
+    async def llm(text, signals, system_prompt):
+        seen["prompt"] = system_prompt
+        from spamogon.detection.llm import LlmVerdict
+        return LlmVerdict(False, "")
+
+    storage.set_prompt(-100, "тематика: барахолка, продажи железа - норма")
+    await make(storage, FakeGateway(), llm=llm).handle(msg(), is_privileged=False)
+
+    assert seen["prompt"] == "тематика: барахолка, продажи железа - норма"
+
+
+async def test_prompt_change_applies_to_next_message_without_restart(storage, chat):
+    seen = []
+
+    async def llm(text, signals, system_prompt):
+        seen.append(system_prompt)
+        from spamogon.detection.llm import LlmVerdict
+        return LlmVerdict(False, "")
+
+    pipe = make(storage, FakeGateway(), llm=llm)
+    storage.set_prompt(-100, "промпт А")
+    await pipe.handle(msg(message_id=1), is_privileged=False)
+    storage.set_prompt(-100, "промпт Б")
+    await pipe.handle(msg(message_id=2), is_privileged=False)
+
+    assert seen == ["промпт А", "промпт Б"]  # тот же процесс, без рестарта

@@ -88,12 +88,22 @@ class Admin:
             )
             return
         registered: list[str] = []
+        blocked: list[str] = []
+        unchecked: list[str] = []
         for chat_id, title in pending:
             existing = self._storage.get_chat(chat_id)
             if existing is not None:
                 self._storage.remove_pending_chat(chat_id)
                 registered.append(f"«{title}» (id={chat_id})")
                 continue
+            # US-001: без прав бот в чате бессилен, а в /chats выглядел бы
+            # подключенным - тихий отказ. Не подключаем, чат ждет в pending.
+            missing = await self._gw.missing_bot_rights(chat_id)
+            if missing:
+                blocked.append(f"«{title}» (id={chat_id}): нет прав - {', '.join(missing)}")
+                continue
+            if missing is None:
+                unchecked.append(f"«{title}» (id={chat_id})")
             # C-004: атомарно забираем pending до create_topic - иначе два
             # конкурентных /addchat создали бы два топика и orphan.
             if not self._storage.claim_pending_chat(chat_id):
@@ -103,13 +113,25 @@ class Admin:
             # режим рискует забанить старожила. Оператор снимет через /watch off.
             self._storage.add_chat(chat_id, topic_id, title, watch_default=True)
             registered.append(f"«{title}» (id={chat_id})")
-        if not registered:
+        if not registered and not blocked:
             return
-        await self._gw.send_topic_message(
-            reply_topic,
-            "Подключены чаты (режим обучения, баны выключены - /watch off для "
-            "боевого):\n" + "\n".join("• " + r for r in registered),
-        )
+        parts: list[str] = []
+        if registered:
+            parts.append(
+                "Подключены чаты (режим обучения, баны выключены - /watch off для "
+                "боевого):\n" + "\n".join("• " + r for r in registered)
+            )
+        if unchecked:
+            parts.append(
+                "Права бота не удалось проверить (Telegram не ответил), чат подключен "
+                "как есть:\n" + "\n".join("• " + r for r in unchecked)
+            )
+        if blocked:
+            parts.append(
+                "Не подключены - выдайте боту права администратора в чате и повторите "
+                "/addchat:\n" + "\n".join("• " + r for r in blocked)
+            )
+        await self._gw.send_topic_message(reply_topic, "\n\n".join(parts))
 
     async def list_chats(self, reply_topic: int) -> None:
         """Список подключенных чатов с режимами active/watch (US-001, /chats)."""

@@ -531,3 +531,64 @@ async def test_captcha_command_toggles_flag(storage, gw, admin):
     assert "включена" in gw.topic_messages[-1]["text"].lower()
     await admin.captcha(chat_id=-100, on=False)
     assert storage.get_chat(-100).captcha is False
+
+
+# --- US-001: права бота в защищаемом чате -----------------------------------
+
+
+async def test_addchat_refuses_chat_where_bot_lacks_rights(storage, gw, admin):
+    # Подключить чат, где бот не может ни удалять, ни банить, значит завести
+    # тихий отказ: в /chats он числится, а на деле бот бессилен.
+    storage.add_pending_chat(-500, "Чат без прав")
+    gw.bot_rights_missing[-500] = ["удаление сообщений", "бан участников"]
+
+    await admin.addchat(issuer_id=OWNER, reply_topic=GENERAL)
+
+    assert gw.created_topics == []
+    assert storage.get_chat(-500) is None
+    assert storage.list_pending_chats() == [(-500, "Чат без прав")]  # ждет прав
+    text = gw.topic_messages[-1]["text"]
+    assert "Чат без прав" in text
+    assert "удаление сообщений" in text and "бан участников" in text
+
+
+async def test_addchat_connects_when_rights_check_unavailable(storage, gw, admin):
+    # Telegram не ответил на проверку прав - подключаем, но честно говорим, что
+    # права не проверены: временный сбой API не должен блокировать привязку.
+    storage.add_pending_chat(-501, "Чат")
+    gw.bot_rights_missing[-501] = None
+
+    await admin.addchat(issuer_id=OWNER, reply_topic=GENERAL)
+
+    assert storage.get_chat(-501) is not None
+    assert "не удалось проверить" in gw.topic_messages[-1]["text"].lower()
+
+
+async def test_addchat_connects_chat_with_rights_and_skips_broken_one(storage, gw, admin):
+    # Один чат в порядке, второй без прав: первый подключается, второй ждет.
+    storage.add_pending_chat(-502, "Хороший")
+    storage.add_pending_chat(-503, "Плохой")
+    gw.bot_rights_missing[-503] = ["права администратора"]
+
+    await admin.addchat(issuer_id=OWNER, reply_topic=GENERAL)
+
+    assert gw.created_topics == ["Хороший"]
+    assert storage.get_chat(-502) is not None
+    assert storage.get_chat(-503) is None
+    assert storage.list_pending_chats() == [(-503, "Плохой")]
+
+
+async def test_spam_bans_even_if_original_message_already_gone(storage):
+    # US-008: "удаляет исходное сообщение, если оно еще существует" - удаление
+    # могло не пройти (сообщение уже стерли), но бан выполняется все равно.
+    from spamogon.models import UserStatus
+
+    gw = FakeGateway(delete_ok=False)
+    adm = Admin(storage, gw, CFG)
+    storage.add_chat(-100, topic_id=7, title="Чат")
+
+    await adm.spam(chat_id=-100, user_id=555, admin_name="Петя", message_id=42)
+
+    assert gw.deleted == [(-100, 42)]  # попытка была
+    assert gw.banned == [(-100, 555)]  # и бан состоялся
+    assert storage.get_or_create_user(-100, 555).status is UserStatus.BANNED
