@@ -38,22 +38,15 @@ cp .env.example .env   # заполнить BOT_TOKEN, ADMIN_CHAT_ID, OWNER_ID, 
 .venv/bin/python -m spamogon
 ```
 
-Обязательные переменные окружения (`.env`, см. `.env.example`): `BOT_TOKEN`,
-`ADMIN_CHAT_ID` (форум-супергруппа с топиками), `OWNER_ID`, `LLM_BASE_URL`,
-`LLM_MODEL`, `LLM_TOKEN`. Необязательные: `DB_PATH` (по умолчанию `spamogon.db`),
-`HTTPS_PROXY` (локальный прокси на боевом хосте, если API недоступны напрямую). Отсутствие
-обязательной переменной - падение на старте с понятным сообщением.
+Обязательные переменные окружения (`.env`, см. `.env.example`): `BOT_TOKEN`, `ADMIN_CHAT_ID` (форум-супергруппа с топиками), `OWNER_ID`, `LLM_BASE_URL`, `LLM_MODEL`, `LLM_TOKEN`. Необязательные: `DB_PATH` (по умолчанию `spamogon.db`), `HTTPS_PROXY` (локальный прокси на боевом хосте, если API недоступны напрямую). Отсутствие обязательной переменной - падение на старте с понятным сообщением.
 
 Тесты: `.venv/bin/python -m pytest -q`.
 
 ## Подключение чата
 
-1. Добавить `@dwl_spamogon_bot` админом в защищаемый чат (права: удалять
-   сообщения, банить).
-2. В админ-чате (топик General) владелец вызывает `/addchat` - бот создаёт
-   топик с названием чата и запоминает маппинг.
-3. Обкатать детекцию без риска: `/watch on` в топике чата (только отчёты, без
-   банов); `/watch off` - боевой режим.
+1. Добавить `@dwl_spamogon_bot` админом в защищаемый чат (права: удалять сообщения, банить).
+2. В админ-чате (топик General) владелец вызывает `/addchat` - бот создаёт топик с названием чата и запоминает маппинг.
+3. Обкатать детекцию без риска: `/watch on` в топике чата (только отчёты, без банов); `/watch off` - боевой режим.
 
 ## Карантин с апелляцией
 
@@ -67,20 +60,11 @@ cp .env.example .env   # заполнить BOT_TOKEN, ADMIN_CHAT_ID, OWNER_ID, 
 
 Кратко - ниже; подробное руководство с правами, ошибками и взаимодействием режимов - [docs/commands.md](docs/commands.md).
 
-В топике чата (доступны участникам админ-чата): `/watch on|off`, `/captcha on|off`, `/action
-ban|mute`, `/setprompt <текст>`, `/prompt`, `/stopwords add|del|list <фраза>`,
-`/ban`, `/unban`, `/unmute`, `/approve`, `/spam` (reply на форвард), `/stats`.
-Цель команд модерации - user_id или `@username`. Под каждым отчётом - кнопки
-модерации (разбан/размут/бан). В General: `/help`, `/addchat`, `/chats`,
-`/delchat <chat_id>` (последние две - только владелец). В защищаемом чате:
-`/report` (reply) - жалоба участника.
+В топике чата (доступны участникам админ-чата): `/watch on|off`, `/captcha on|off`, `/action ban|mute`, `/setprompt <текст>`, `/prompt`, `/stopwords add|del|list <фраза>`, `/ban`, `/unban`, `/unmute`, `/approve`, `/spam` (reply на форвард), `/stats`. Цель команд модерации - user_id или `@username`. Под каждым отчётом - кнопки модерации (разбан/размут/бан). В General: `/help`, `/addchat`, `/chats`, `/delchat <chat_id>` (последние две - только владелец). В защищаемом чате: `/report` (reply) - жалоба участника.
 
 ## Деплой
 
-Любой Linux-хост с systemd, без Docker. Юнит - `deploy/spamogon.service`
-(venv, `EnvironmentFile=.env`, `Restart=on-failure`, логи в journald,
-исходящие при необходимости через `HTTPS_PROXY`). Установка: скопировать
-репозиторий в `/opt/spamogon`, создать venv и `.env`, затем:
+Любой Linux-хост с systemd, без Docker. Юнит - `deploy/spamogon.service` (venv, `EnvironmentFile=.env`, `Restart=on-failure`, логи в journald, исходящие при необходимости через `HTTPS_PROXY`). Установка: скопировать репозиторий в `/opt/spamogon`, создать venv и `.env`, затем:
 
 ```bash
 sudo cp deploy/spamogon.service /etc/systemd/system/
