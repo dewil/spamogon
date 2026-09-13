@@ -13,11 +13,12 @@
 а повод поправить вызовы конструктора в этом файле под настоящий контракт.
 """
 
+from spamogon.config import Config
 from spamogon.detection.ladder import BanlistHit
 from spamogon.pipeline import Pipeline
 from spamogon.storage import Storage
 
-from tests.fakes import FakeGateway
+from tests.fakes import FakeGateway, ham
 
 CHAT_ID = -100
 TOPIC_ID = 1
@@ -43,9 +44,13 @@ def make_pipeline(banlist_check, watch=False):
     storage = Storage.connect(":memory:")
     storage.add_chat(CHAT_ID, TOPIC_ID, "Test chat")
     if watch:
-        storage.set_mode(CHAT_ID, "watch")
+        storage.set_watch(CHAT_ID, True)
     gw = FakeGateway()
-    pipeline = Pipeline(gateway=gw, storage=storage, banlist_check=banlist_check)
+    # Уточнение контракта этапа 6: обязательные зависимости и реальный set_watch.
+    config = Config(bot_token="t", admin_chat_id=-500, owner_id=1,
+                    llm_base_url="http://llm", llm_model="m", llm_token="k")
+    pipeline = Pipeline(gateway=gw, storage=storage, config=config,
+                        banlist_check=banlist_check, llm_classify=ham())
     return pipeline, gw, storage
 
 

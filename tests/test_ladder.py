@@ -1,4 +1,4 @@
-from spamogon.detection.ladder import Action, evaluate
+from spamogon.detection.ladder import Action, BanlistHit, evaluate
 from spamogon.detection.llm import LlmVerdict
 from spamogon.models import IncomingMessage, User, UserStatus
 
@@ -14,11 +14,12 @@ def newcomer(msg_count=0):
 
 
 async def cas_true(uid):
-    return True
+    # FR-026: контракт лесенки сменился с bool на BanlistHit, алиаса нет.
+    return BanlistHit(source="cas")
 
 
 async def cas_false(uid):
-    return False
+    return None
 
 
 def llm_const(verdict):
@@ -35,7 +36,7 @@ async def eval_default(m, **over):
         system_prompt="",
         is_privileged=False,
         threshold=3,
-        cas_check=cas_false,
+        banlist_check=cas_false,
         llm_classify=llm_const(LlmVerdict(False, "ok")),
     )
     kw.update(over)
@@ -52,13 +53,13 @@ async def test_privileged_skipped_without_calling_cas_or_llm():
 
     async def cas(uid):
         called["cas"] = True
-        return True
+        return BanlistHit(source="cas")
 
     async def llm(t, s, p):
         called["llm"] = True
         return LlmVerdict(True, "x")
 
-    d = await eval_default(msg(text="spam"), is_privileged=True, cas_check=cas, llm_classify=llm)
+    d = await eval_default(msg(text="spam"), is_privileged=True, banlist_check=cas, llm_classify=llm)
     assert d.action == Action.SKIP
     assert called == {"cas": False, "llm": False}
 
@@ -75,7 +76,7 @@ async def test_cas_match_bans_without_llm():
         llm_called["n"] += 1
         return LlmVerdict(False, "ham")
 
-    d = await eval_default(msg(text="x"), cas_check=cas_true, llm_classify=llm)
+    d = await eval_default(msg(text="x"), banlist_check=cas_true, llm_classify=llm)
     assert d.action == Action.BAN
     assert d.layer == "cas"
     assert llm_called["n"] == 0
@@ -134,7 +135,7 @@ async def test_message_without_text_is_not_sent_to_llm():
         system_prompt="",
         is_privileged=False,
         threshold=3,
-        cas_check=cas_false,
+        banlist_check=cas_false,
         llm_classify=llm,
     )
     assert called == []
@@ -155,7 +156,7 @@ async def test_whitespace_only_message_is_not_sent_to_llm():
         system_prompt="",
         is_privileged=False,
         threshold=3,
-        cas_check=cas_false,
+        banlist_check=cas_false,
         llm_classify=llm,
     )
     assert called == [] and decision.action == Action.PASS_CLEAN
@@ -171,7 +172,7 @@ async def test_cas_still_catches_textless_spammer():
         system_prompt="",
         is_privileged=False,
         threshold=3,
-        cas_check=cas_true,
+        banlist_check=cas_true,
         llm_classify=llm_const(LlmVerdict(True, 'спам')),
     )
     assert decision.action == Action.BAN and decision.layer == "cas"

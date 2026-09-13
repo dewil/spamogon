@@ -102,11 +102,16 @@ class Storage:
             "ALTER TABLE users ADD COLUMN username TEXT",
             "ALTER TABLE chats ADD COLUMN action TEXT NOT NULL DEFAULT 'ban'",
             "ALTER TABLE chats ADD COLUMN captcha INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE chats ADD COLUMN cleanup INTEGER NOT NULL DEFAULT 0",
         ):
             try:
                 conn.execute(ddl)
-            except sqlite3.OperationalError:
-                pass  # колонка уже есть
+            except sqlite3.OperationalError as exc:
+                # Сверка раунда 2: только повторная миграция безопасна.
+                # Сбой БД не должен давать старт с неполной схемой.
+                if "duplicate column name" not in str(exc).lower():
+                    conn.close()
+                    raise
         conn.commit()
         return cls(conn)
 
@@ -121,12 +126,13 @@ class Storage:
         # watch для нового чата берётся из watch_default; при повторном добавлении
         # COALESCE сохраняет уже выставленный оператором режим, а не сбрасывает его.
         self._conn.execute(
-            "INSERT OR REPLACE INTO chats (chat_id, topic_id, title, watch, llm_prompt, action) "
+            "INSERT OR REPLACE INTO chats (chat_id, topic_id, title, watch, llm_prompt, action, cleanup) "
             "VALUES (?, ?, ?, "
             "COALESCE((SELECT watch FROM chats WHERE chat_id=?), ?), "
             "(SELECT llm_prompt FROM chats WHERE chat_id=?), "
-            "COALESCE((SELECT action FROM chats WHERE chat_id=?), 'ban'))",
-            (chat_id, topic_id, title, chat_id, 1 if watch_default else 0, chat_id, chat_id),
+            "COALESCE((SELECT action FROM chats WHERE chat_id=?), 'ban'), "
+            "COALESCE((SELECT cleanup FROM chats WHERE chat_id=?), 0))",
+            (chat_id, topic_id, title, chat_id, 1 if watch_default else 0, chat_id, chat_id, chat_id),
         )
         self._conn.commit()
 
@@ -187,6 +193,12 @@ class Storage:
             "FROM pending_quarantines WHERE deadline_ts <= ?", (now,)
         ).fetchall()
         return [_quarantine(r) for r in rows]
+
+    def set_cleanup(self, chat_id: int, on: bool) -> None:
+        self._conn.execute(
+            "UPDATE chats SET cleanup=? WHERE chat_id=?", (1 if on else 0, chat_id)
+        )
+        self._conn.commit()
 
     def set_captcha(self, chat_id: int, on: bool) -> None:
         self._conn.execute(
@@ -531,6 +543,7 @@ class Storage:
             "checked": 0,
             "bans": 0,
             "bans_cas": 0,
+            "bans_lols": 0,
             "bans_llm": 0,
             "unbans": 0,
             "watch_detects": 0,
@@ -545,6 +558,8 @@ class Storage:
                 agg["bans"] += n
                 if layer == "cas":
                     agg["bans_cas"] += n
+                elif layer == "lols":
+                    agg["bans_lols"] += n
                 elif layer == "llm":
                     agg["bans_llm"] += n
             elif kind == "unban":
@@ -578,6 +593,7 @@ def _chat(row: sqlite3.Row | None) -> Chat | None:
         llm_prompt=row["llm_prompt"],
         action=row["action"] if "action" in row.keys() else "ban",
         captcha=bool(row["captcha"]) if "captcha" in row.keys() else False,
+        cleanup=bool(row["cleanup"]) if "cleanup" in row.keys() else False,
     )
 
 

@@ -30,8 +30,17 @@ CFG = Config(
 class FakeBot:
     """get_chat_member падает -> _is_privileged трактует как обычного участника."""
 
+    id = 123456
+
     async def get_chat_member(self, chat_id, user_id):
         raise RuntimeError("no network in tests")
+
+
+class MemberBot(FakeBot):
+    # Раунд 2: штатный вход требует известного статуса; исключение теперь
+    # означает отказ от проверки, а не подтверждение отсутствия привилегий.
+    async def get_chat_member(self, chat_id, user_id):
+        return SimpleNamespace(status="member")
 
 
 def _user(uid=555, name="Вася", username="vasya", is_bot=False):
@@ -68,7 +77,7 @@ def _pipe(storage, gw, llm):
         storage=storage,
         gateway=gw,
         config=CFG,
-        cas_check=cas_result(False),
+        banlist_check=cas_result(False),
         llm_classify=llm,
         clock=lambda: 1000.0,
     )
@@ -277,7 +286,7 @@ async def test_username_removed_clears_mapping(storage):
 # --- этап-3 FR-015: аккаунты-боты идут через лесенку --------------------------
 
 
-class AdminBot:
+class AdminBot(FakeBot):
     """get_chat_member -> administrator: бот-участник является админом чата."""
 
     async def get_chat_member(self, chat_id, user_id):
@@ -361,7 +370,7 @@ async def test_bot_added_by_member_alerts_topic(storage, chat):
     gw = FakeGateway()
     pipe = _pipe(storage, gw, ham())
     m = _msg(text=None, new_chat_members=[_user(uid=900, name="XBot", username="x_bot", is_bot=True)])
-    await process_message(m, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
+    await process_message(m, bot=MemberBot(), storage=storage, pipeline=pipe, config=CFG)
     assert len(gw.topic_messages) == 1
     alert = gw.topic_messages[0]
     assert "x_bot" in alert["text"] and "Вася" in alert["text"]  # кто и кого
@@ -396,7 +405,7 @@ async def test_several_bots_added_alert_each(storage, chat):
         _user(uid=900, username="a_bot", is_bot=True),
         _user(uid=901, username="b_bot", is_bot=True),
     ])
-    await process_message(m, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
+    await process_message(m, bot=MemberBot(), storage=storage, pipeline=pipe, config=CFG)
     assert len(gw.topic_messages) == 2
     joined = " ".join(t["text"] for t in gw.topic_messages)
     assert "a_bot" in joined and "b_bot" in joined
@@ -407,7 +416,7 @@ async def test_human_added_no_alert(storage, chat):
     gw = FakeGateway()
     pipe = _pipe(storage, gw, ham())
     m = _msg(text=None, new_chat_members=[_user(uid=902, username="dude", is_bot=False)])
-    await process_message(m, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
+    await process_message(m, bot=MemberBot(), storage=storage, pipeline=pipe, config=CFG)
     assert gw.topic_messages == []
 
 
@@ -416,7 +425,7 @@ async def test_bot_added_in_unregistered_chat_no_alert(storage):
     gw = FakeGateway()
     pipe = _pipe(storage, gw, ham())
     m = _msg(text=None, new_chat_members=[_user(uid=900, username="x_bot", is_bot=True)])
-    await process_message(m, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
+    await process_message(m, bot=MemberBot(), storage=storage, pipeline=pipe, config=CFG)
     assert gw.topic_messages == []
 
 
@@ -449,7 +458,7 @@ async def test_human_join_triggers_captcha(storage, chat):
     gw = FakeGateway()
     pipe = _pipe(storage, gw, ham())
     m = _msg(text=None, new_chat_members=[_user(uid=902, name="Новичок", is_bot=False)])
-    await process_message(m, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
+    await process_message(m, bot=MemberBot(), storage=storage, pipeline=pipe, config=CFG)
     assert (-100, 902) in gw.muted
     assert gw.chat_messages and gw.chat_messages[-1]["chat_id"] == -100
     assert storage.has_pending_captcha(-100, 902) is True
@@ -461,7 +470,7 @@ async def test_bot_join_does_not_get_captcha(storage, chat):
     gw = FakeGateway()
     pipe = _pipe(storage, gw, ham())
     m = _msg(text=None, new_chat_members=[_user(uid=900, username="x_bot", is_bot=True)])
-    await process_message(m, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
+    await process_message(m, bot=MemberBot(), storage=storage, pipeline=pipe, config=CFG)
     assert gw.muted == [] and storage.has_pending_captcha(-100, 900) is False
 
 
@@ -469,7 +478,7 @@ async def test_join_without_captcha_flag_is_untouched(storage, chat):
     gw = FakeGateway()
     pipe = _pipe(storage, gw, ham())
     m = _msg(text=None, new_chat_members=[_user(uid=902, is_bot=False)])
-    await process_message(m, bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
+    await process_message(m, bot=MemberBot(), storage=storage, pipeline=pipe, config=CFG)
     assert gw.muted == [] and gw.chat_messages == []
 
 
@@ -507,3 +516,254 @@ async def test_owner_message_is_not_checked(storage):
 
     assert gw.banned == [] and gw.deleted == [] and gw.reports == []
     assert storage.get_or_create_user(-100, CFG.owner_id).msg_count == 0
+
+
+@pytest.mark.parametrize("watch", [False, True])
+async def test_join_hit_skips_captcha_and_cleanup_follows_bot_alert(storage, chat, watch):
+    # FR-028/029: проверяем переходник целиком, включая смешанное событие входа.
+    from spamogon.detection.ladder import BanlistHit
+
+    events = []
+
+    class Gateway(FakeGateway):
+        async def ban_member(self, chat_id, user_id):
+            events.append(("ban", user_id))
+            return await super().ban_member(chat_id, user_id)
+
+        async def send_report(self, *args, **kwargs):
+            events.append(("report", None))
+            return await super().send_report(*args, **kwargs)
+
+        async def mute_member(self, chat_id, user_id):
+            events.append(("captcha", user_id))
+            return await super().mute_member(chat_id, user_id)
+
+        async def send_topic_message(self, *args, **kwargs):
+            events.append(("bot_alert", None))
+            return await super().send_topic_message(*args, **kwargs)
+
+        async def delete_message(self, chat_id, message_id):
+            events.append(("delete", message_id))
+            return await super().delete_message(chat_id, message_id)
+
+    async def check(uid):
+        events.append(("check", uid))
+        return BanlistHit("lols") if uid in (901, 903) else None
+
+    gw = Gateway()
+    pipe = Pipeline(storage=storage, gateway=gw, config=CFG,
+                    banlist_check=check, llm_classify=ham())
+    storage.set_captcha(-100, True)
+    storage.set_cleanup(-100, True)
+    storage.set_watch(-100, watch)
+    message = _msg(text=None, new_chat_members=[
+        _user(uid=901), _user(uid=902), _user(uid=903, is_bot=True),
+    ])
+    await process_message(message, bot=MemberBot(), storage=storage, pipeline=pipe, config=CFG)
+    assert [uid for kind, uid in events if kind == "check"] == [901, 902, 903]
+    assert gw.banned == ([] if watch else [(-100, 901), (-100, 903)])
+    assert gw.muted == ([] if watch else [(-100, 902)])
+    if not watch:
+        assert events.index(("check", 902)) < events.index(("captcha", 902))
+    assert len(gw.reports) == 2 and all("lols" in r["text"] for r in gw.reports)
+    assert events[-2:] == [("bot_alert", None), ("delete", 9)]
+    assert gw.deleted == [(-100, 9)]
+
+
+@pytest.mark.parametrize("cleanup", [False, True])
+@pytest.mark.parametrize("event", ["join", "leave", "title"])
+async def test_cleanup_only_join_and_leave_when_enabled(storage, chat, cleanup, event):
+    storage.set_cleanup(-100, cleanup)
+    gw = FakeGateway()
+    pipe = _pipe(storage, gw, ham())
+    changes = {"join": {"new_chat_members": [_user(uid=902)]},
+               "leave": {"left_chat_member": _user(uid=902)},
+               "title": {"new_chat_title": "Новое имя"}}
+    await process_message(_msg(text=None, **changes[event]), bot=MemberBot(),
+                          storage=storage, pipeline=pipe, config=CFG)
+    assert gw.deleted == ([(-100, 9)] if cleanup and event != "title" else [])
+
+
+async def test_failed_join_checks_still_allow_captcha_alert_and_cleanup(storage, chat):
+    async def unavailable(uid):
+        raise RuntimeError("списки недоступны")
+
+    storage.set_cleanup(-100, True)
+    storage.set_captcha(-100, True)
+    gw = FakeGateway()
+    pipe = Pipeline(storage=storage, gateway=gw, config=CFG,
+                    banlist_check=unavailable, llm_classify=ham())
+    await process_message(_msg(text=None, new_chat_members=[_user(uid=902), _user(uid=903, is_bot=True)]),
+                          bot=MemberBot(), storage=storage, pipeline=pipe, config=CFG)
+    assert gw.banned == []
+    assert gw.muted == [(-100, 902)]
+    assert gw.topic_messages and gw.deleted == [(-100, 9)]
+
+
+async def test_anonymous_adder_does_not_hide_join_event(storage, chat):
+    seen = []
+
+    async def check(uid):
+        seen.append(uid)
+        return None
+
+    gw = FakeGateway()
+    pipe = Pipeline(storage=storage, gateway=gw, config=CFG,
+                    banlist_check=check, llm_classify=ham())
+    await process_message(_msg(text=None, sender_chat=SimpleNamespace(id=-100),
+                               new_chat_members=[_user(uid=902)]),
+                          bot=MemberBot(), storage=storage, pipeline=pipe, config=CFG)
+    assert seen == [902]
+
+
+async def test_privileged_join_is_exempt_but_bot_alert_remains(storage, chat):
+    class AdminBot(FakeBot):
+        async def get_chat_member(self, chat_id, user_id):
+            return SimpleNamespace(status="administrator")
+
+    async def check(uid):
+        pytest.fail("FR-002: админа не проверяем")
+
+    gw = FakeGateway()
+    pipe = Pipeline(storage=storage, gateway=gw, config=CFG,
+                    banlist_check=check, llm_classify=ham())
+    storage.set_captcha(-100, True)
+    await process_message(_msg(text=None, new_chat_members=[_user(uid=902, is_bot=True)]),
+                          bot=AdminBot(), storage=storage, pipeline=pipe, config=CFG)
+    assert gw.banned == [] and gw.muted == []
+    assert gw.topic_messages
+
+
+async def test_join_unknown_privileges_does_not_ban_but_keeps_alert_and_cleanup(storage, chat, caplog):
+    from spamogon.detection.ladder import BanlistHit
+
+    checked = []
+
+    async def hit(uid):
+        checked.append(uid)
+        return BanlistHit("lols")
+
+    gw = FakeGateway()
+    pipe = Pipeline(storage=storage, gateway=gw, config=CFG,
+                    banlist_check=hit, llm_classify=spam())
+    storage.set_captcha(-100, True)
+    storage.set_cleanup(-100, True)
+    await process_message(
+        _msg(text=None, new_chat_members=[_user(uid=902), _user(uid=903, is_bot=True)]),
+        bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG,
+    )
+    assert checked == [] and gw.banned == [] and gw.muted == []
+    assert gw.topic_messages and gw.deleted == [(-100, 9)]
+    assert "неизвестны права" in caplog.text and "902" in caplog.text
+
+
+async def test_message_unknown_privileges_still_uses_ladder(storage, chat):
+    from spamogon.detection.ladder import BanlistHit
+
+    checked = []
+
+    async def hit(uid):
+        checked.append(uid)
+        return BanlistHit("cas")
+
+    gw = FakeGateway()
+    pipe = Pipeline(storage=storage, gateway=gw, config=CFG,
+                    banlist_check=hit, llm_classify=ham())
+    await process_message(_msg(), bot=FakeBot(), storage=storage, pipeline=pipe, config=CFG)
+    assert checked == [555] and gw.banned == [(-100, 555)]
+
+
+@pytest.mark.parametrize("lookup_fails", [False, True])
+async def test_own_bot_join_skips_lookup_and_banlist(storage, chat, lookup_fails):
+    from spamogon.detection.ladder import BanlistHit
+
+    looked_up, checked = [], []
+
+    class Bot(MemberBot):
+        async def get_chat_member(self, chat_id, user_id):
+            looked_up.append(user_id)
+            if lookup_fails:
+                raise RuntimeError("Telegram offline")
+            return await super().get_chat_member(chat_id, user_id)
+
+    async def hit(uid):
+        checked.append(uid)
+        return BanlistHit("lols")
+
+    bot = Bot()
+    gw = FakeGateway()
+    pipe = Pipeline(storage=storage, gateway=gw, config=CFG,
+                    banlist_check=hit, llm_classify=spam())
+    await process_message(_msg(text=None, new_chat_members=[_user(uid=bot.id, is_bot=True)]),
+                          bot=bot, storage=storage, pipeline=pipe, config=CFG)
+    assert bot.id not in looked_up and checked == [] and gw.banned == []
+    assert gw.topic_messages  # FR-016: исключение из детекции не отменяет алерт.
+
+
+@pytest.mark.parametrize("failure_at", ["ban", "captcha"])
+async def test_one_join_failure_keeps_other_members_and_alert_but_skips_cleanup(
+    storage, chat, caplog, failure_at,
+):
+    from spamogon.detection.ladder import BanlistHit
+
+    checked = []
+
+    class Gateway(FakeGateway):
+        async def ban_member(self, chat_id, user_id):
+            if user_id == 901 and failure_at == "ban":
+                raise RuntimeError("сбой первого бана")
+            return await super().ban_member(chat_id, user_id)
+
+    async def check(uid):
+        checked.append(uid)
+        if uid == 901 and failure_at == "captcha":
+            return None
+        return BanlistHit("lols")
+
+    gw = Gateway()
+    pipe = Pipeline(storage=storage, gateway=gw, config=CFG,
+                    banlist_check=check, llm_classify=ham())
+    if failure_at == "captcha":
+        async def failed_captcha(chat_id, user_id, name):
+            raise RuntimeError("сбой первой капчи")
+        pipe.challenge_captcha = failed_captcha
+    storage.set_cleanup(-100, True)
+    await process_message(
+        _msg(text=None, new_chat_members=[_user(uid=901), _user(uid=902, is_bot=True)]),
+        bot=MemberBot(), storage=storage, pipeline=pipe, config=CFG,
+    )
+    assert checked == [901, 902]
+    assert gw.banned == [(-100, 902)]
+    assert gw.reports and gw.topic_messages
+    # Сверка раунда 3: обработка входа оказалась неполной, поэтому сервисное
+    # сообщение остается - след события полезнее чистоты ленты, когда
+    # неизвестно, проверен ли вошедший.
+    assert gw.deleted == []
+    assert "сбой проверки входа" in caplog.text and "901" in caplog.text
+    assert "уборка сервисного сообщения пропущена" in caplog.text
+
+
+async def _never_hit(uid):
+    return None
+
+
+async def test_bot_alert_failure_does_not_break_handler_and_skips_cleanup(storage, chat, caplog):
+    # Исключение из алерта о боте не должно уносить обработчик целиком; уборка
+    # при этом пропускается по тому же правилу, что и при сбое участника.
+    gw = FakeGateway()
+    pipe = Pipeline(storage=storage, gateway=gw, config=CFG,
+                    banlist_check=_never_hit, llm_classify=ham())
+
+    async def failing_alert(*a, **kw):
+        raise RuntimeError("сбой алерта")
+
+    pipe.alert_bot_added = failing_alert
+    storage.set_cleanup(-100, True)
+
+    await process_message(
+        _msg(text=None, new_chat_members=[_user(uid=903, is_bot=True)]),
+        bot=MemberBot(), storage=storage, pipeline=pipe, config=CFG,
+    )
+
+    assert gw.deleted == []
+    assert "сбой алерта о боте" in caplog.text

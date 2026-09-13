@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from .models import BanIntent, IncomingMessage
 
-_LAYER_LABEL = {"cas": "CAS", "llm": "LLM", "flood": "ФЛУД"}
+_LAYER_LABEL = {"cas": "CAS", "lols": "lols", "llm": "LLM", "flood": "ФЛУД"}
 
 # A-003: правка сообщения новичка перепроверяется, поэтому на одно сообщение
 # приходит несколько похожих отчётов. Маркер отличает их от нового сообщения.

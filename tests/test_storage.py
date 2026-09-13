@@ -1,3 +1,5 @@
+import pytest
+
 from spamogon.models import UserStatus
 
 
@@ -254,3 +256,49 @@ def test_pending_captcha_survives_restart(storage_path):
     s1.add_pending_captcha(-100, 555, message_id=42, deadline_ts=1000.0)
     s2 = Storage.connect(storage_path)
     assert s2.has_pending_captcha(-100, 555) is True
+
+
+@pytest.mark.parametrize("column", ["muted", "username", "action", "captcha", "cleanup"])
+@pytest.mark.parametrize("reason", ["database is locked", "malformed database schema"])
+def test_column_migration_does_not_hide_database_errors(monkeypatch, column, reason):
+    import sqlite3
+    from spamogon.storage import Storage
+
+    real_connect = sqlite3.connect
+    connections = []
+
+    class Connection(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            if sql.startswith("ALTER TABLE") and f"ADD COLUMN {column} " in sql:
+                raise sqlite3.OperationalError(reason)
+            return super().execute(sql, *args, **kwargs)
+
+    def connect(path):
+        conn = real_connect(path, factory=Connection)
+        connections.append(conn)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    try:
+        with pytest.raises(sqlite3.OperationalError, match=reason):
+            Storage.connect(":memory:")
+    finally:
+        for conn in connections:
+            conn.close()
+
+
+def test_duplicate_columns_allow_restart_without_losing_settings(storage_path):
+    from spamogon.storage import Storage
+
+    st = Storage.connect(storage_path)
+    st.add_chat(-100, 7, "Чат")
+    st.set_captcha(-100, True)
+    st.set_cleanup(-100, True)
+    st.close()
+    # На втором старте все пять ALTER получают duplicate column name.
+    st = Storage.connect(storage_path)
+    try:
+        assert st.get_chat(-100).captcha is True
+        assert st.get_chat(-100).cleanup is True
+    finally:
+        st.close()

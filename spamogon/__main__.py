@@ -1,6 +1,6 @@
 """Точка входа: сборка зависимостей и запуск long-polling (FR-014).
 
-Все секреты - из окружения (config). Исходящие (Telegram, CAS, LLM) идут через
+Все секреты - из окружения (config). Исходящие (Telegram, CAS, lols, LLM) идут через
 HTTPS_PROXY, если задан. Состояние - в SQLite,
 рестарт не теряет данные (NFR-003).
 """
@@ -16,7 +16,7 @@ from aiogram.client.session.aiohttp import AiohttpSession
 
 from .admin import Admin
 from .config import Config, ConfigError, load_config
-from .detection import cas, llm
+from .detection import banlists, cas, llm, lols
 from .detection.llm import LlmVerdict
 from .handlers.bot import build_dispatcher
 from .handlers.telegram_gateway import AiogramGateway
@@ -33,11 +33,15 @@ def _make_bot(config: Config) -> Bot:
     return Bot(token=config.bot_token, session=session)
 
 
-def _make_cas_check(client: httpx.AsyncClient):
-    async def cas_check(user_id: int) -> bool:
-        return await cas.cas_check(user_id, client)
+def _make_banlist_check(client: httpx.AsyncClient):
+    async def check(user_id: int):
+        return await banlists.check_banlists(
+            user_id,
+            cas=lambda uid: cas.cas_check(uid, client),
+            lols=lambda uid: lols.lols_check(uid, client),
+        )
 
-    return cas_check
+    return check
 
 
 def _make_llm_classify(client: httpx.AsyncClient, config: Config):
@@ -66,7 +70,7 @@ async def _run(config: Config) -> None:
             storage=storage,
             gateway=gateway,
             config=config,
-            cas_check=_make_cas_check(http),
+            banlist_check=_make_banlist_check(http),
             llm_classify=_make_llm_classify(http, config),
         )
         admin = Admin(storage, gateway, config)

@@ -137,6 +137,56 @@ async def process_message(
     chat_registered = storage.get_chat(message.chat.id) is not None
     if chat_registered:
         _harvest_topic_name(message, storage)
+    # FR-028/029: событие относится к вошедшим, даже если добавивший анонимен.
+    # Сначала проверки, затем уборка носителя события.
+    if chat_registered and (message.new_chat_members or message.left_chat_member):
+        # Сверка раунда 3: если хоть часть обработки сорвалась, носитель события
+        # не убираем - след входа в ленте полезнее чистоты, когда неизвестно,
+        # проверили ли вошедшего.
+        incomplete = False
+        for u in message.new_chat_members or []:
+            try:
+                # FR-028, сверка раунда 2: свой id защищаем независимо от
+                # прав, а неизвестный статус не дает разрешения на автобан.
+                if u.id == bot.id:
+                    continue
+                if await _privilege_status(bot, message.chat.id, u.id, config) is not False:
+                    continue
+                hit = await pipeline.check_join(message.chat.id, u.id, is_bot=u.is_bot)
+                if not hit and not u.is_bot:
+                    await pipeline.challenge_captcha(message.chat.id, u.id, u.full_name)
+            except Exception:  # noqa: BLE001
+                # FR-028/029: сбой одного участника не должен терять всю
+                # пачку входа и алерт о боте.
+                incomplete = True
+                log.exception("сбой проверки входа (chat=%s, user=%s)", message.chat.id, u.id)
+        added_bots = [u for u in (message.new_chat_members or []) if u.is_bot]
+        if added_bots:
+            # FR-016/028: алерт нужен и после бана бота, и при добавлении
+            # админом - сам факт доступа бота к переписке важен владельцу.
+            adder = message.from_user
+            adder_is_admin = message.sender_chat is not None or (
+                adder is not None
+                and await _is_privileged(bot, message.chat.id, adder.id, config)
+            )
+            try:
+                await pipeline.alert_bot_added(
+                    message.chat.id,
+                    adder.full_name if adder else "неизвестен",
+                    adder.id if adder else 0,
+                    added_bots,
+                    adder_is_admin=adder_is_admin,
+                )
+            except Exception:  # noqa: BLE001
+                # Сбой алерта не должен уносить с собой уборку и остальную ветку.
+                incomplete = True
+                log.exception("сбой алерта о боте (chat=%s)", message.chat.id)
+        if incomplete:
+            log.warning("уборка сервисного сообщения пропущена: обработка входа "
+                        "неполна (chat=%s)", message.chat.id)
+        else:
+            await pipeline.cleanup_service_message(message.chat.id, message.message_id)
+        return
     # A-002: посты с sender_chat (анонимный админ, привязанный канал) и сообщения
     # без from_user не проверяются. Этот скип - ПЕРВЫМ, до бот-ветки (FR-015):
     # иначе снятие is_bot-скипа зацепило бы @GroupAnonymousBot. Диагностический
@@ -153,32 +203,6 @@ async def process_message(
                 getattr(sc, "title", None),
             )
         return
-    # FR-015 (инцидент 2026-07-24): аккаунты-боты дальше НЕ скипаются - идут
-    # через штатную лесенку. Боты-админы отсекутся _is_privileged; авто-approve
-    # ботам не копится (pipeline); свои сообщения бот в апдейтах не получает.
-    # FR-016: бот, добавленный непривилегированным участником, - алерт в топик.
-    added_bots = [u for u in (message.new_chat_members or []) if getattr(u, "is_bot", False)]
-    if chat_registered and added_bots:
-        # Уведомляем о ЛЮБОМ вошедшем боте, включая добавленного админом
-        # (решение dwl 2026-07-30): бот видит переписку чата, и админ,
-        # добавляя его, мог не подумать о доступе к диалогам. Роль
-        # добавившего едет в текст как сигнал, а не как гейт.
-        adder_is_admin = await _is_privileged(bot, message.chat.id, message.from_user.id, config)
-        await pipeline.alert_bot_added(
-            message.chat.id,
-            message.from_user.full_name,
-            message.from_user.id,
-            added_bots,
-            adder_is_admin=adder_is_admin,
-        )
-        # дальше обычный путь: это сервисное сообщение, is_service отсечет ниже
-    # FR-023: вошедшим людям - капча (если включена в этом чате). Боты идут
-    # мимо: для них есть алерт о добавлении выше.
-    if chat_registered:
-        for u in (message.new_chat_members or []):
-            if getattr(u, "is_bot", False):
-                continue
-            await pipeline.challenge_captcha(message.chat.id, u.id, u.full_name)
     incoming = _incoming_with_topic(message, storage)
     if is_edit:
         # A-003: пометка едет в отчет - иначе перепроверка правки выглядит
@@ -214,12 +238,20 @@ async def process_message(
 
 async def _is_privileged(bot: Bot, chat_id: int, user_id: int, config: Config) -> bool:
     """Владелец или админ защищаемого чата -> не проверяется (FR-002 п.1)."""
+    # Для сообщений сохраняем лесенку при сбое Telegram; на входе цена
+    # ошибки выше, поэтому там используется трехзначный статус напрямую.
+    return await _privilege_status(bot, chat_id, user_id, config) is True
+
+
+async def _privilege_status(bot: Bot, chat_id: int, user_id: int, config: Config) -> bool | None:
+    """None означает, что Telegram не позволил установить привилегии."""
     if user_id == config.owner_id:
         return True
     try:
         member = await bot.get_chat_member(chat_id, user_id)
-    except Exception:
-        return False
+    except Exception as exc:
+        log.warning("неизвестны права участника (chat=%s, user=%s): %s", chat_id, user_id, exc)
+        return None
     return member.status in _PRIVILEGED_STATUSES
 
 
@@ -494,6 +526,13 @@ def _register_admin(router: Router, storage: Storage, admin: Admin, gateway, con
             await gateway.send_topic_message(chat.topic_id, "Использование: /watch on|off")
             return
         await admin.watch(chat.chat_id, arg == "on")
+
+    @router.message(Command("cleanup"))
+    async def cmd_cleanup(message: Message, command: CommandObject):
+        chat = chat_for_topic(message)
+        if chat is None:
+            return
+        await admin.cleanup(chat.chat_id, chat.topic_id, (command.args or "").strip().lower())
 
     @router.message(Command("captcha"))
     async def on_captcha(message: Message, command: CommandObject):

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -36,6 +37,7 @@ CFG = Config(
 )
 
 FAKE_TOKEN = "123456:AAHfake-token_ForTests1234567890"
+
 
 
 def _user(uid, name="Вася", username="vasya", is_bot=False):
@@ -220,7 +222,7 @@ def bot():
 def test_build_dispatcher_assembles(storage, bot):
     gw = FakeGateway()
     pipeline = Pipeline(
-        storage=storage, gateway=gw, config=CFG, cas_check=cas_result(False), llm_classify=ham()
+        storage=storage, gateway=gw, config=CFG, banlist_check=cas_result(False), llm_classify=ham()
     )
     admin = Admin(storage, gw, CFG)
     reporter = ReportHandler(storage=storage, gateway=gw)
@@ -253,7 +255,7 @@ async def test_ban_in_topic_applies_to_linked_chat_via_real_router(storage):
     bot = Bot(FAKE_TOKEN)
     admin = Admin(storage, gw, CFG)
     pipeline = Pipeline(storage=storage, gateway=gw, config=CFG,
-                        cas_check=cas_result(False), llm_classify=ham())
+                        banlist_check=cas_result(False), llm_classify=ham())
     reporter = ReportHandler(storage=storage, gateway=gw)
     dp = build_dispatcher(bot=bot, storage=storage, gateway=gw, config=CFG,
                           pipeline=pipeline, admin=admin, reporter=reporter)
@@ -293,7 +295,7 @@ async def test_spam_on_user_forward_bans_author_and_warns_about_manual_delete(st
     bot = Bot(FAKE_TOKEN)
     admin = Admin(storage, gw, CFG)
     pipeline = Pipeline(storage=storage, gateway=gw, config=CFG,
-                        cas_check=cas_result(False), llm_classify=ham())
+                        banlist_check=cas_result(False), llm_classify=ham())
     reporter = ReportHandler(storage=storage, gateway=gw)
     dp = build_dispatcher(bot=bot, storage=storage, gateway=gw, config=CFG,
                           pipeline=pipeline, admin=admin, reporter=reporter)
@@ -316,3 +318,36 @@ async def test_spam_on_user_forward_bans_author_and_warns_about_manual_delete(st
 
     assert gw.banned == [(-100, 778)]
     assert any("вручную" in m["text"].lower() for m in gw.topic_messages)
+
+
+@pytest.mark.parametrize("arg,enabled", [("on", True), ("off", False), ("maybe", True)])
+async def test_cleanup_command_uses_linked_chat(storage, arg, enabled):
+    """FR-029: настройка меняется через настоящий маршрут команды в топике."""
+    import datetime
+    from aiogram.types import Chat, Message, Update, User
+
+    storage.add_chat(-100, 77, "Первый чат")
+    storage.add_chat(-200, 88, "Второй чат")
+    storage.set_cleanup(-100, True)
+    gw = FakeGateway()
+    bot = Bot(FAKE_TOKEN)
+    pipeline = Pipeline(storage=storage, gateway=gw, config=CFG,
+                        banlist_check=cas_result(False), llm_classify=ham())
+    dp = build_dispatcher(bot=bot, storage=storage, gateway=gw, config=CFG,
+                          pipeline=pipeline, admin=Admin(storage, gw, CFG),
+                          reporter=ReportHandler(storage=storage, gateway=gw))
+    command = Message(
+        message_id=42, date=datetime.datetime.now(datetime.timezone.utc),
+        chat=Chat(id=CFG.admin_chat_id, type="supergroup"),
+        from_user=User(id=1, is_bot=False, first_name="Админ"),
+        message_thread_id=77, text=f"/cleanup {arg}",
+    )
+    try:
+        await dp.feed_update(bot, Update(update_id=1, message=command))
+    finally:
+        await bot.session.close()
+    assert storage.get_chat(-100).cleanup is enabled
+    assert storage.get_chat(-200).cleanup is False
+    assert gw.topic_messages[-1]["topic_id"] == 77
+    if arg == "maybe":
+        assert "Использование" in gw.topic_messages[-1]["text"]

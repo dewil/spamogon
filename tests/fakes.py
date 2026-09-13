@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from spamogon.detection.ladder import BanlistHit
 from spamogon.detection.llm import LlmVerdict
 from spamogon.gateway import BanOutcome
 
@@ -96,8 +97,9 @@ class FakeGateway:
 
 
 def cas_result(value):
+    # FR-026: прежний CAS-дубль теперь возвращает результат общего шага.
     async def f(uid):
-        return value
+        return BanlistHit(source="cas") if value else None
 
     return f
 

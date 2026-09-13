@@ -18,7 +18,7 @@ from .storage import Storage
 
 HELP_TEXT = (
     "Спамогон - анти-спам бот для нескольких чатов. Проверяет только новичков "
-    "лесенкой: CAS-бан-лист -> стоп-слова и эвристики -> LLM. Найденный спам "
+    "лесенкой: бан-листы CAS и lols -> стоп-слова и эвристики -> LLM. Найденный спам "
     "удаляет и банит автора, отчёт с кнопкой разбана шлёт в топик чата. Каждый "
     "подключённый чат - отдельный топик здесь, в админ-чате.\n"
     "\n"
@@ -39,6 +39,7 @@ HELP_TEXT = (
     "/watch on|off - обучение / боевой режим\n"
     "/action ban|mute|quarantine - что делать со спамом новичка\n"
     "/captcha on|off - капча на входе: кнопка \"Подтвердить\", иначе кик\n"
+    "/cleanup on|off - убирать сообщения о входе и выходе\n"
     "/stats - статистика по чату\n"
     "/setprompt <текст> - доп. инструкция LLM для этого чата\n"
     "/prompt - показать текущий промпт\n"
@@ -347,6 +348,17 @@ class Admin:
             message_id,
         )
 
+    async def cleanup(self, chat_id: int, topic_id: int, mode: str) -> None:
+        """FR-029: уборка включается отдельно для каждого чата."""
+        if self._storage.get_chat(chat_id) is None:
+            return
+        if mode not in ("on", "off"):
+            await self._gw.send_topic_message(topic_id, "Использование: /cleanup on|off")
+            return
+        self._storage.set_cleanup(chat_id, mode == "on")
+        state = "включена" if mode == "on" else "выключена"
+        await self._gw.send_topic_message(topic_id, f"Уборка сообщений о входе и выходе {state}.")
+
     async def captcha(self, chat_id: int, on: bool) -> None:
         """FR-023: включить/выключить капчу на входе в этом чате."""
         chat = self._storage.get_chat(chat_id)
@@ -506,7 +518,7 @@ class Admin:
             s = data[key]
             lines.append(
                 f"{label}: проверено {s['checked']}, "
-                f"банов {s['bans']} (CAS {s['bans_cas']} / LLM {s['bans_llm']}), "
+                f"банов {s['bans']} (CAS {s['bans_cas']} / lols {s['bans_lols']} / LLM {s['bans_llm']}), "
                 f"разбанов {s['unbans']}, watch-детектов {s['watch_detects']}, "
                 f"hard-алертов {s['hard_alerts']}, мутов {s['mutes']}"
             )

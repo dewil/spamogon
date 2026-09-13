@@ -85,6 +85,10 @@ def _signals_summary(signals: Signals) -> str:
         f"только медиа: {'да' if signals.media_only else 'нет'}",
         f"форвард из канала: {'да' if signals.forwarded_from_channel else 'нет'}",
     ]
+    if signals.offenses is not None:
+        parts.append(f"репутация lols: offenses (чатов со спамом): {signals.offenses}")
+    if signals.spam_factor is not None:
+        parts.append(f"репутация lols: spam_factor: {signals.spam_factor}")
     return "; ".join(parts)
 
 

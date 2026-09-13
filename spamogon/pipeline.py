@@ -21,7 +21,7 @@ from .config import Config
 from .detection.albums import AlbumTracker
 from .detection.flood import FloodTracker
 from .detection.hardfilter import hard_hit
-from .detection.ladder import Action, Decision, evaluate
+from .detection.ladder import Action, BanlistCheck, Decision, evaluate
 from .detection.llm import LlmVerdict
 from .gateway import BanOutcome, TelegramGateway
 from .models import IncomingMessage, Signals, UserStatus
@@ -44,7 +44,6 @@ FLOOD_MAX_ANY = 6
 FLOOD_WINDOW_SAME_S = 120.0
 FLOOD_MAX_SAME = 3
 
-CasCheck = Callable[[int], Awaitable[bool]]
 LlmClassify = Callable[[str, Signals, str], Awaitable["LlmVerdict | None"]]
 
 
@@ -55,14 +54,14 @@ class Pipeline:
         storage: Storage,
         gateway: TelegramGateway,
         config: Config,
-        cas_check: CasCheck,
+        banlist_check: BanlistCheck,
         llm_classify: LlmClassify,
         clock: Callable[[], float] = time.time,
     ):
         self._storage = storage
         self._gw = gateway
         self._config = config
-        self._cas_check = cas_check
+        self._banlist_check = banlist_check
         self._llm_classify = llm_classify
         self._clock = clock
         self._last_llm_notice: dict[int, float] = {}
@@ -122,7 +121,7 @@ class Pipeline:
             system_prompt=chat.llm_prompt or "",
             is_privileged=is_privileged,
             threshold=self._config.newcomer_threshold,
-            cas_check=self._cas_check,
+            banlist_check=self._banlist_check,
             llm_classify=self._llm_classify,
         )
 
@@ -273,6 +272,60 @@ class Pipeline:
         else:
             await self._enforce_ban(msg, chat.topic_id, decision, link)
 
+    async def check_join(self, chat_id: int, user_id: int, *, is_bot: bool = False) -> bool:
+        """FR-028: True означает попадание, при котором капча не нужна.
+
+        В watch тоже True: отчет заменяет бан, но известному спамеру капчу
+        не выдаем. Решение админа approve защищаем как в обычной лесенке.
+        """
+        chat = self._storage.get_chat(chat_id)
+        if chat is None or user_id == self._config.owner_id:
+            return False
+        user = self._storage.get_or_create_user(chat_id, user_id)
+        if user.status == UserStatus.APPROVED:
+            return False
+        if user.status == UserStatus.BANNED:
+            return True
+        try:
+            hit = await self._banlist_check(user_id)
+        except Exception:  # noqa: BLE001
+            log.exception("бан-листы на входе недоступны (chat=%s, user=%s)", chat_id, user_id)
+            return False
+        if hit is None or not hit.banned:
+            return False
+        # B-002: за время запроса админ мог одобрить участника или включить watch.
+        chat = self._storage.get_chat(chat_id)
+        if chat is None:
+            return False
+        user = self._storage.get_or_create_user(chat_id, user_id)
+        if user.status == UserStatus.APPROVED:
+            return False
+        if user.status == UserStatus.BANNED:
+            return True
+        source = "CAS" if hit.source == "cas" else "lols"
+        decision = Decision(Action.BAN, layer=hit.source, reason=f"при входе в чат: в базе {source}")
+        # FR-029: сервисное сообщение принадлежит событию, а не спамеру.
+        # Его удаляет хендлер после всех проверок, здесь сообщения еще нет.
+        msg = IncomingMessage(chat_id=chat_id, user_id=user_id, is_bot=is_bot)
+        self._storage.log_event(chat_id, user_id, kind="check", layer=hit.source)
+        if chat.watch:
+            await self._watch_detect(msg, chat.topic_id, decision)
+        else:
+            # FR-028 задает бан на входе; action относится к спам-сообщениям.
+            await self._enforce_ban(msg, chat.topic_id, decision)
+        return True
+
+    async def cleanup_service_message(self, chat_id: int, message_id: int) -> None:
+        """FR-029: уборка не зависит от watch и не меняет результат детекции."""
+        chat = self._storage.get_chat(chat_id)
+        if chat is None or not chat.cleanup:
+            return
+        try:
+            if not await self._gw.delete_message(chat_id, message_id):
+                log.warning("уборка: не удалось удалить (chat=%s, message=%s)", chat_id, message_id)
+        except Exception:  # noqa: BLE001
+            log.exception("уборка: сбой удаления (chat=%s, message=%s)", chat_id, message_id)
+
     async def challenge_captcha(self, chat_id: int, user_id: int, name: str) -> None:
         """FR-023: выдать капчу вошедшему. Сбой не должен ронять обработку."""
         try:
@@ -345,6 +398,8 @@ class Pipeline:
         Иначе из публикации в четыре фото исчезает одно, а реклама остается.
         Пометка spam нужна опоздавшим частям: они удаляются на входе.
         """
+        if not msg.message_id:
+            return  # FR-028: бан на входе происходит до первого сообщения.
         ids = [msg.message_id]
         if msg.media_group_id:
             self._albums.mark_spam(msg.chat_id, msg.media_group_id)

@@ -25,7 +25,7 @@ def make(storage, gateway, cas=None, llm=None, clock=None):
         storage=storage,
         gateway=gateway,
         config=CFG,
-        cas_check=cas or cas_result(False),
+        banlist_check=cas or cas_result(False),
         llm_classify=llm or ham(),
         clock=clock or (lambda: 1000.0),
     )

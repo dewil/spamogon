@@ -28,6 +28,7 @@ class Chat:
     # FR-023: капча на входе. По умолчанию выключена - она трогает ВСЕХ новых
     # участников, а не подозрительных, поэтому включается точечно.
     captcha: bool = False
+    cleanup: bool = False
 
 
 @dataclass(frozen=True)
@@ -128,3 +129,5 @@ class Signals:
     # (чужой текст, поэтому тоже недоверенные ДАННЫЕ).
     is_reply: bool = False
     reply_to_text: str | None = None
+    offenses: int | None = None
+    spam_factor: float | None = None
