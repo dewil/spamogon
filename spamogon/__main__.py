@@ -16,7 +16,7 @@ from aiogram.client.session.aiohttp import AiohttpSession
 
 from .admin import Admin
 from .config import Config, ConfigError, load_config
-from .detection import banlists, cas, llm, lols
+from .detection import banlists, cas, jev, llm, lols
 from .detection.llm import LlmVerdict
 from .handlers.bot import build_dispatcher
 from .handlers.telegram_gateway import AiogramGateway
@@ -60,6 +60,15 @@ def _make_llm_classify(client: httpx.AsyncClient, config: Config):
     return llm_classify
 
 
+def _make_jev_shadow(client: httpx.AsyncClient, config: Config, *, card_provider=None, observer=None):
+    # В runtime нет card_provider: даже включенный флаг не допускает реальный поток.
+    return jev.JevShadow(
+        enabled=config.jev_enabled, client=client, token=config.jev_token,
+        model=config.jev_model, timeout_s=config.jev_timeout_s,
+        card_provider=card_provider, observer=observer,
+    )
+
+
 async def _run(config: Config) -> None:
     storage = Storage.connect(config.db_path)
     bot = _make_bot(config)
@@ -72,6 +81,7 @@ async def _run(config: Config) -> None:
             config=config,
             banlist_check=_make_banlist_check(http),
             llm_classify=_make_llm_classify(http, config),
+            jev_shadow=_make_jev_shadow(http, config),
         )
         admin = Admin(storage, gateway, config)
         reporter = ReportHandler(storage=storage, gateway=gateway)

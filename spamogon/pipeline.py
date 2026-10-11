@@ -21,6 +21,7 @@ from .config import Config
 from .detection.albums import AlbumTracker
 from .detection.flood import FloodTracker
 from .detection.hardfilter import hard_hit
+from .detection.jev import JevShadow
 from .detection.ladder import Action, BanlistCheck, Decision, evaluate
 from .detection.llm import LlmVerdict
 from .gateway import BanOutcome, TelegramGateway
@@ -57,12 +58,14 @@ class Pipeline:
         banlist_check: BanlistCheck,
         llm_classify: LlmClassify,
         clock: Callable[[], float] = time.time,
+        jev_shadow: JevShadow | None = None,
     ):
         self._storage = storage
         self._gw = gateway
         self._config = config
         self._banlist_check = banlist_check
         self._llm_classify = llm_classify
+        self._jev_shadow = jev_shadow
         self._clock = clock
         self._last_llm_notice: dict[int, float] = {}
         self._last_veteran_alert: dict[tuple[int, int], float] = {}
@@ -123,6 +126,7 @@ class Pipeline:
             threshold=self._config.newcomer_threshold,
             banlist_check=self._banlist_check,
             llm_classify=self._llm_classify,
+            jev_shadow=self._jev_shadow,
         )
 
         if decision.action == Action.SKIP:

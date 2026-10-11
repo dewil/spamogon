@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 
 from ..models import IncomingMessage, Signals, User, UserStatus
 from .filters import extract_signals
+from .jev import JevResult, JevShadow
 from .llm import LlmVerdict
 
 
@@ -53,6 +54,7 @@ async def evaluate(
     threshold: int,
     banlist_check: BanlistCheck,
     llm_classify: LlmClassify,
+    jev_shadow: JevShadow | None = None,
 ) -> Decision:
     # 1-2. approved/админ/владелец и сервисные сообщения - пропуск.
     if msg.is_service or is_privileged or user.status != UserStatus.NEWCOMER:
@@ -77,8 +79,23 @@ async def evaluate(
     if not msg.text.strip():
         return Decision(Action.PASS_CLEAN, signals=signals)
 
+    # FR-031: shadow сравнивает решения, но не участвует в модерации.
+    shadow_result = None
+    if jev_shadow is not None:
+        try:
+            shadow_result = await jev_shadow.check(msg, signals)
+        except Exception:
+            shadow_result = JevResult("unavailable")
+
     # 5. LLM: финальный вердикт.
     verdict = await llm_classify(msg.text, signals, system_prompt)
+    if shadow_result is not None and shadow_result.status != "skipped":
+        try:
+            jev_shadow.record(shadow_result, "unavailable" if verdict is None
+                              else "spam" if verdict.is_spam else "ham")
+        except Exception:
+            # Ошибка observer не меняет LLM/действие; чужой exception не логируем.
+            pass
     if verdict is None:
         return Decision(Action.LLM_UNAVAILABLE, signals=signals)
     if verdict.is_spam:
