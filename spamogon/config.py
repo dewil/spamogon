@@ -40,6 +40,25 @@ class Config:
     jev_token: str = ""
     jev_model: str = DEFAULT_JEV_MODEL
     jev_timeout_s: float = 3.0
+    jev_approved_chat_ids: tuple[int, ...] = ()
+
+
+def _jev_approved_chat_ids(value: str) -> tuple[int, ...]:
+    if value == "":
+        return ()
+    error = "JEV_APPROVED_CHAT_IDS должен содержать уникальные отрицательные signed 64-bit ID через запятую"
+    if type(value) is not str:
+        raise ConfigError(error)
+    ids = []
+    for segment in value.split(","):
+        segment = segment.strip()
+        if not re.fullmatch(r"-[1-9][0-9]*", segment) or len(segment) > 20:
+            raise ConfigError(error)
+        chat_id = int(segment)
+        if chat_id < -(2**63) or chat_id in ids:
+            raise ConfigError(error)
+        ids.append(chat_id)
+    return tuple(ids)
 
 
 def validate_jev_settings(model: str, timeout_s: float) -> None:
@@ -121,4 +140,5 @@ def load_config(env: dict | None = None, dotenv_path: str = ".env") -> Config:
         jev_token=jev_token,
         jev_model=jev_model,
         jev_timeout_s=jev_timeout_s,
+        jev_approved_chat_ids=_jev_approved_chat_ids(env.get("JEV_APPROVED_CHAT_IDS", "")),
     )

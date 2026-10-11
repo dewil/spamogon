@@ -1,4 +1,4 @@
-"""FR-031: выключенный по умолчанию Jev shadow, только разрешенные PublicCard.
+"""FR-031/033: Jev shadow для отдельно разрешенных карточек.
 
 Контракт OpenRouter: https://openrouter.ai/docs/api/api-reference/alphadecisions/submit-a-decisions-request
 Результат служит сравнению с LLM, никогда не управляет модерацией.
@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import math
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
@@ -35,6 +36,48 @@ class PublicCard:
 
 
 @dataclass(frozen=True)
+class OwnerApprovedCard:
+    text: str
+    rules: str = ""
+    has_media: bool = False
+    owner_export_approved: bool = False
+    contains_sensitive_data: bool = True
+
+
+# Защита от очевидных ПД/секретов, а не гарантия обнаружения всех ПД.
+_SENSITIVE_TEXT = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]"
+    r"|[^\s@]+@[^\s@]+"
+    r"|@[A-Za-z0-9_]{5,}"
+    r"|(?:\d[+ ()-]*){9}\d"
+    r"|[A-Za-z][A-Za-z0-9+.-]*://[^\s/?#]*@"
+    r"|(?i:\b(?:Bearer\s+|(?:token|api_key|password|secret)=\s*)\S+)"
+    r"|(?ai:sk-[a-z0-9_-]{20,})"
+    r"|(?i:\b(?:vless|vmess|trojan|ss|wireguard)://)"
+)
+
+
+class SourceApprovedCardProvider:
+    """Адресное согласие владельца на текст источника; публичность не заявляется."""
+
+    def __init__(self, approved_chat_ids: tuple[int, ...]):
+        if (type(approved_chat_ids) is not tuple
+                or any(type(cid) is not int or not -(2**63) <= cid < 0 for cid in approved_chat_ids)
+                or len(set(approved_chat_ids)) != len(approved_chat_ids)):
+            raise ValueError("approved_chat_ids must be a tuple of unique negative signed 64-bit IDs")
+        self._approved_chat_ids = approved_chat_ids
+
+    async def __call__(self, msg: IncomingMessage, signals: Signals) -> OwnerApprovedCard | None:
+        if type(msg.chat_id) is not int or msg.chat_id not in self._approved_chat_ids:
+            return None
+        if (type(msg.text) is not str or not msg.text.strip() or len(msg.text) > 4000
+                or type(msg.has_media) is not bool or _SENSITIVE_TEXT.search(msg.text)):
+            return None
+        return OwnerApprovedCard(msg.text, has_media=msg.has_media,
+                                 owner_export_approved=True, contains_sensitive_data=False)
+
+
+@dataclass(frozen=True)
 class JevResult:
     status: str
     choice: str | None = None
@@ -45,14 +88,20 @@ class JevResult:
     cost: float | None = None
 
 
-CardProvider = Callable[[IncomingMessage, Signals], Awaitable[PublicCard | None]]
+CardProvider = Callable[[IncomingMessage, Signals], Awaitable[PublicCard | OwnerApprovedCard | None]]
 Observer = Callable[[dict], None]
 
 
-def _allowed(card: PublicCard) -> bool:
+def _allowed(card: PublicCard | OwnerApprovedCard) -> bool:
+    if isinstance(card, PublicCard):
+        approved = card.approved_public is True and card.contains_private_data is False
+    elif isinstance(card, OwnerApprovedCard):
+        approved = (card.owner_export_approved is True and card.contains_sensitive_data is False
+                    and type(card.text) is str and type(card.rules) is str)
+    else:
+        return False
     return (
-        isinstance(card, PublicCard)
-        and card.approved_public is True and card.contains_private_data is False
+        approved
         and isinstance(card.text, str) and bool(card.text.strip()) and len(card.text) <= 4000
         and isinstance(card.rules, str) and len(card.rules) <= 4000
         and type(card.has_media) is bool
@@ -84,7 +133,7 @@ def _parse(data: dict) -> tuple[str, float, float | None]:
 
 
 async def classify(
-    card: PublicCard, *, client: httpx.AsyncClient, token: str,
+    card: PublicCard | OwnerApprovedCard, *, client: httpx.AsyncClient, token: str,
     model: str = DEFAULT_JEV_MODEL, timeout_s: float = 3.0,
 ) -> JevResult:
     validate_jev_settings(model, timeout_s)

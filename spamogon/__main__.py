@@ -61,7 +61,9 @@ def _make_llm_classify(client: httpx.AsyncClient, config: Config):
 
 
 def _make_jev_shadow(client: httpx.AsyncClient, config: Config, *, card_provider=None, observer=None):
-    # В runtime нет card_provider: даже включенный флаг не допускает реальный поток.
+    # Без списка явно разрешенных источников сохраняется default deny.
+    if card_provider is None and config.jev_enabled and config.jev_approved_chat_ids:
+        card_provider = jev.SourceApprovedCardProvider(config.jev_approved_chat_ids)
     return jev.JevShadow(
         enabled=config.jev_enabled, client=client, token=config.jev_token,
         model=config.jev_model, timeout_s=config.jev_timeout_s,
