@@ -1,7 +1,7 @@
 """LLM-проверка (FR-002 п.5): текст + сигналы + per-chat промпт -> spam/ham.
 
 OpenAI-совместимый chat/completions endpoint. Структурированный ответ (JSON).
-Временный сбой -> одна повторная попытка; неудача после ретрая -> None
+Временный сбой -> повтор в пределах бюджета запросов; исчерпание -> None
 (вызывающий трактует как недоступность, fail-open FR-005).
 """
 
@@ -51,6 +51,17 @@ MAX_TEXT_LEN = 4000
 REPLY_CTX_LEN = 300
 
 
+def _model_candidates(model: str, fallbacks) -> list[str]:
+    candidates = [model]
+    seen = {model}
+    for fallback in fallbacks or ():
+        name = fallback.strip()
+        if name and name not in seen:
+            candidates.append(name)
+            seen.add(name)
+    return candidates
+
+
 def model_sequence(model: str, fallbacks, attempts: int) -> list[str]:
     """Какую модель брать на каждой попытке.
 
@@ -59,7 +70,7 @@ def model_sequence(model: str, fallbacks, attempts: int) -> list[str]:
     отпускает со второй попытки (4 отказа из 6 за 10 дней вылечились
     повтором). Платим только когда он реально занят.
     """
-    tail = list(fallbacks or [])[: max(0, attempts - 1)]
+    tail = _model_candidates(model, fallbacks)[1:][: max(0, attempts - 1)]
     head = [model] * (attempts - len(tail))
     return head + tail
 
@@ -153,7 +164,7 @@ def _parse(data: dict) -> LlmVerdict:
     # недоступность. Бросаем ValueError -> classify вернёт None (fail-open с
     # пометкой), вместо тихого пропуска как ham.
     if verdict not in _VALID_VERDICTS:
-        raise ValueError(f"неизвестный вердикт LLM: {verdict!r}")
+        raise ValueError("неизвестный вердикт LLM")
     return LlmVerdict(is_spam=verdict == "spam", reason=str(parsed.get("reason", "")))
 
 
@@ -184,11 +195,12 @@ async def classify(
     messages = _build_messages(text, signals, system_prompt)
     headers = {"Authorization": f"Bearer {token}"}
     url = f"{base_url.rstrip('/')}/chat/completions"
-    models = model_sequence(model, fallback_models, retries + 1)
-    dead: set[str] = set()
-    for attempt, current in enumerate(models):
-        if current in dead:
-            continue  # эту модель уже отвергли в этом же вызове
+    models = _model_candidates(model, fallback_models)
+    budget = retries + 1
+    model_index = 0
+    # Каждый оборот расходует ровно один client.post, а не номинальный слот.
+    for attempt in range(budget):
+        current = models[model_index]
         payload = {
             "model": current,
             "messages": messages,
@@ -200,30 +212,38 @@ async def classify(
             resp.raise_for_status()
             return _parse(resp.json())
         except httpx.HTTPError as e:
+            response = getattr(e, "response", None)
+            status = response.status_code if response is not None else None
             # Модель снята с раздачи или не принимает такой запрос: повтор и
             # пауза бессмысленны (11.09.2026 - бесплатную gpt-oss-20b убрали из
             # каталога, и каждое сообщение ждало две безнадёжные попытки и 4 с
             # пауз, прежде чем дойти до запасной). Сразу берём следующую модель.
             if _model_unavailable(e):
-                dead.add(current)
-                log.warning("LLM: модель %s недоступна (%s) - пробуем следующую", current, e)
+                log.warning("LLM: запрос %d, модель %s негодна (тип %s, HTTP %s)",
+                            attempt + 1, current, type(e).__name__, status)
+                model_index += 1
+                if model_index == len(models):
+                    return None
                 continue
             # Остальное (обрыв канала, 429, 5xx) - лечится повтором.
-            if attempt >= retries:
-                log.warning("LLM недоступна после %d попыток (модель %s): %s",
-                            attempt + 1, current, e)
+            remaining = budget - attempt - 1
+            if not remaining:
+                log.warning("LLM недоступна после %d запросов (модель %s, тип %s, HTTP %s)",
+                            attempt + 1, current, type(e).__name__, status)
                 return None
+            # Резервируем по попытке для следующих кандидатов; последний живой
+            # получает весь остаток, включая освободившиеся после 400/404 слоты.
+            if remaining <= len(models) - model_index - 1:
+                model_index += 1
             pause = BACKOFF_S[min(attempt, len(BACKOFF_S) - 1)]
-            log.info("LLM: попытка %d на %s не удалась (%s), через %.0f с пробуем %s",
-                     attempt + 1, current, e, pause, models[attempt + 1])
+            log.info("LLM: запрос %d на %s не удался (тип %s, HTTP %s), через %.0f с пробуем %s",
+                     attempt + 1, current, type(e).__name__, status, pause, models[model_index])
             await sleep(pause)
         except (KeyError, ValueError, IndexError, TypeError, AttributeError) as e:
             # A-003: ответ пришел, но разобрать нечего (choices=null,
             # content=null, вердикт вне spam/ham). Повтор бессмыслен -
             # трактуем как недоступность и выходим сразу.
-            log.warning("LLM вернула неразбираемый ответ: %s", e)
+            log.warning("LLM: запрос %d, модель %s, неразбираемый ответ (тип %s)",
+                        attempt + 1, current, type(e).__name__)
             return None
-    if dead:
-        log.warning("LLM: ни одна модель не доступна (%s) - проверь LLM_MODEL/LLM_FALLBACK_MODELS",
-                    ", ".join(sorted(dead)))
     return None
