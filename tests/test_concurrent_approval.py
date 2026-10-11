@@ -196,8 +196,7 @@ async def test_join_pending_group_survives_third_ham_and_releases_conservatively
         assert state(storage).msg_count == 3 and state(storage).status == UserStatus.NEWCOMER
         release.set()
         if outcome == "error":
-            with pytest.raises(RuntimeError):
-                await pending
+            assert await pending is False  # preserve check_join ban-list fail-open
         else:
             await pending
         if outcome == "spam":
