@@ -1,0 +1,3 @@
+# Synthetic sentinel injected into mocked HTTP exceptions to verify log redaction.
+# Not a credential; no env or live API is used. Exact frozen test finding only.
+tests/test_llm_attempt_budget.py:generic-api-key:162
