@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from dataclasses import dataclass
 
 from .models import BanIntent, Chat, PendingCaptcha, PendingQuarantine, User, UserStatus
 
@@ -84,9 +85,21 @@ CREATE INDEX IF NOT EXISTS idx_events_chat_ts ON events (chat_id, ts);
 """
 
 
+@dataclass
+class _ApprovalGroup:
+    threshold: int
+    pending: int = 0
+    blocked: bool = False
+    allow_auto_approve: bool = True
+    clean_credit: bool = False
+
+
 class Storage:
     def __init__(self, conn: sqlite3.Connection):
         self._conn = conn
+        # FR-032: общий для всех Pipeline/vouch учет в рамках этого Storage.
+        self._approval_groups: dict[tuple[int, int], _ApprovalGroup] = {}
+        self._approval_tickets: dict[object, tuple[int, int]] = {}
 
     @classmethod
     def connect(cls, path: str) -> "Storage":
@@ -116,6 +129,8 @@ class Storage:
         return cls(conn)
 
     def close(self) -> None:
+        self._approval_tickets.clear()
+        self._approval_groups.clear()
         self._conn.close()
 
     # --- chats -------------------------------------------------------------
@@ -300,29 +315,77 @@ class Storage:
             return User(chat_id, user_id, UserStatus.NEWCOMER, 0)
         return _user(row)
 
+    def begin_approval_check(
+        self, chat_id: int, user_id: int, threshold: int, *, allow_auto_approve: bool = True
+    ) -> object | None:
+        """Отложить auto-approve до выхода всей группы уже начатых проверок."""
+        if self.get_chat(chat_id) is None:
+            return None
+        if self.get_or_create_user(chat_id, user_id).status != UserStatus.NEWCOMER:
+            return None
+        key = (chat_id, user_id)
+        group = self._approval_groups.get(key)
+        if group is None:
+            group = self._approval_groups[key] = _ApprovalGroup(threshold)
+        group.threshold = max(group.threshold, threshold)
+        group.allow_auto_approve = group.allow_auto_approve and allow_auto_approve
+        group.pending += 1
+        ticket = object()
+        self._approval_tickets[ticket] = key
+        return ticket
+
+    def finish_approval_check(self, ticket: object | None, *, blocked: bool = False) -> bool:
+        """Закрыть свой ticket один раз; True только при новой авто-промоции."""
+        key = self._approval_tickets.pop(ticket, None)
+        if key is None:
+            return False
+        group = self._approval_groups[key]
+        group.blocked = group.blocked or blocked
+        group.pending -= 1
+        if group.pending:
+            return False
+        del self._approval_groups[key]
+        if group.blocked or not group.allow_auto_approve or not group.clean_credit:
+            return False
+        # Только NEWCOMER: ручные решения и mute всегда имеют приоритет.
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE users SET status='approved' WHERE chat_id=? AND user_id=? "
+                "AND status='newcomer' AND muted=0 AND msg_count>=?",
+                (*key, group.threshold),
+            )
+        return cur.rowcount == 1
+
     def count_clean_message(self, chat_id: int, user_id: int, threshold: int) -> tuple[int, bool]:
         """Учесть чистое сообщение новичка. Возвращает (новый счетчик, approved?).
 
-        После threshold-го чистого сообщения пользователь авто-approve (FR-003).
+        Во время проверок FR-032 повышение откладывается; явный mute не снимается.
         """
-        self.get_or_create_user(chat_id, user_id)  # гарантируем строку
-        # Атомарно: инкремент счетчика и промоушен newcomer->approved одним
-        # UPDATE. banned/approved НИКОГДА не понижается (B-001): CASE трогает
-        # статус только для newcomer, достигшего порога. Иначе поздняя ham-ветка
-        # затирала бы BANNED, выставленный конкурентной spam-веткой.
-        self._conn.execute(
-            "UPDATE users SET msg_count = msg_count + 1, "
-            "status = CASE WHEN status='newcomer' AND msg_count + 1 >= ? "
-            "THEN 'approved' ELSE status END "
-            "WHERE chat_id=? AND user_id=?",
-            (threshold, chat_id, user_id),
-        )
-        self._conn.commit()
-        row = self._conn.execute(
-            "SELECT msg_count, status FROM users WHERE chat_id=? AND user_id=?",
-            (chat_id, user_id),
-        ).fetchone()
-        return row["msg_count"], row["status"] == UserStatus.APPROVED.value
+        group = self._approval_groups.get((chat_id, user_id))
+        try:
+            self.get_or_create_user(chat_id, user_id)  # гарантируем строку
+            # CASE не понижает APPROVED/BANNED; при ошибке записи credit нет.
+            with self._conn:
+                self._conn.execute(
+                    "UPDATE users SET msg_count = msg_count + 1, "
+                    "status = CASE WHEN status='newcomer' AND muted=0 "
+                    "AND msg_count + 1 >= ? AND ? THEN 'approved' ELSE status END "
+                    "WHERE chat_id=? AND user_id=?",
+                    (threshold, group is None, chat_id, user_id),
+                )
+                row = self._conn.execute(
+                    "SELECT msg_count, status FROM users WHERE chat_id=? AND user_id=?",
+                    (chat_id, user_id),
+                ).fetchone()
+                result = row["msg_count"], row["status"] == UserStatus.APPROVED.value
+        except Exception:
+            if group is not None:
+                group.blocked = True
+            raise
+        if group is not None:
+            group.clean_credit = True
+            group.threshold = max(group.threshold, threshold)
+        return result
 
     def _set_status(self, chat_id: int, user_id: int, status: UserStatus) -> None:
         self.get_or_create_user(chat_id, user_id)

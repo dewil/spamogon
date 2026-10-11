@@ -83,9 +83,25 @@ class Pipeline:
     async def handle(
         self, msg: IncomingMessage, *, is_privileged: bool, count_clean: bool = True
     ) -> None:
+        ticket = None
+        if not is_privileged and not msg.is_service:
+            ticket = self._storage.begin_approval_check(
+                msg.chat_id, msg.user_id, self._config.newcomer_threshold,
+                allow_auto_approve=not msg.is_bot,
+            )
+        blocked = True  # исключение/CancelledError также закрывает группу без approve
+        try:
+            blocked = await self._handle(msg, is_privileged=is_privileged, count_clean=count_clean)
+        finally:
+            self._storage.finish_approval_check(ticket, blocked=blocked)
+
+    async def _handle(
+        self, msg: IncomingMessage, *, is_privileged: bool, count_clean: bool
+    ) -> bool:
+        """Прежние решения/effects; bool запрещает auto-approve активной группы."""
         chat = self._storage.get_chat(msg.chat_id)
         if chat is None:
-            return
+            return False
         gid = msg.media_group_id
         if gid:
             # Альбом: подпись висит только на первой части, остальные приходят
@@ -99,7 +115,7 @@ class Pipeline:
                 # Публикация уже признана спамом - опоздавшую часть просто
                 # удаляем: разбирать и отчитываться повторно незачем.
                 await self._gw.delete_message(msg.chat_id, msg.message_id)
-                return
+                return True
         user = self._storage.get_or_create_user(msg.chat_id, msg.user_id)
         # FR-018: флуд-слой ДО LLM. Дешево, детерминированно и работает, когда
         # LLM недоступна (иначе fail-open пропускал всю волну). Правки не
@@ -112,7 +128,7 @@ class Pipeline:
                                      message_id=msg.message_id, has_media=msg.has_media)
             if hit is not None:
                 await self._handle_flood(msg, chat, hit)
-                return
+                return True
         stopwords = self._storage.list_stopwords(msg.chat_id)
         # Имя топика форум-чата едет в LLM через Signals (user-часть, данные) -
         # см. filters.extract_signals; в операторский system_prompt не подмешиваем
@@ -130,37 +146,37 @@ class Pipeline:
         )
 
         if decision.action == Action.SKIP:
-            return
+            return False
 
         if decision.action == Action.LLM_UNAVAILABLE:
             await self._notify_llm_unavailable(chat.chat_id, chat.topic_id)
-            return
+            return True
 
         if decision.action == Action.PASS_CLEAN:
             # Edit новичка перепроверяется на спам, но не засчитывается как новое
             # чистое сообщение (A-004): иначе message + N edit -> ложный approve.
             if not count_clean:
-                return
+                return False
             self._storage.log_event(msg.chat_id, msg.user_id, kind="check")
             if msg.is_bot:
                 # FR-015: боты не копят авто-approve - доверие не набирают
                 # (спам-бот умеет молчать до атаки), каждое сообщение
                 # неодобренного бота проверяется заново. Белый список - /approve.
-                return
+                return False
             if not msg.text.strip():
                 # Сообщение без текста лесенка пропускает не разобравшись (в
                 # LLM его не отправляем, см. ladder 4a), поэтому и доверия оно
                 # не дает: иначе тремя фото без подписи копится авто-approve, а
                 # дальше текст спамера проверяет только узкий hard-фильтр.
-                return
+                return False
             # FR-030: доверие за альбом начисляется только после чистой
             # подписи; первая часть без текста не расходует этот учет.
             if gid and not self._albums.claim_clean(msg.chat_id, gid):
-                return
+                return False
             self._storage.count_clean_message(
                 msg.chat_id, msg.user_id, self._config.newcomer_threshold
             )
-            return
+            return False
 
         # decision.action == Action.BAN.
         # Перечитываем состояние НЕПОСРЕДСТВЕННО перед enforcement: за время
@@ -169,11 +185,11 @@ class Pipeline:
         fresh_chat = self._storage.get_chat(msg.chat_id)
         fresh_user = self._storage.get_or_create_user(msg.chat_id, msg.user_id)
         if fresh_chat is None or fresh_user.status != UserStatus.NEWCOMER:
-            return
+            return True
         if gid and not self._albums.claim_report(msg.chat_id, gid):
             # Вердикт по этой публикации уже вынесен: альбом из четырех фото
             # не должен давать четыре отчета.
-            return
+            return True
         self._storage.log_event(msg.chat_id, msg.user_id, kind="check", layer=decision.layer)
         if fresh_chat.watch:
             await self._watch_detect(msg, fresh_chat.topic_id, decision)
@@ -185,6 +201,7 @@ class Pipeline:
             await self._enforce_mute(msg, fresh_chat.topic_id, decision)
         else:
             await self._enforce_ban(msg, fresh_chat.topic_id, decision)
+        return True
 
     async def handle_veteran(self, msg: IncomingMessage, *, is_privileged: bool) -> None:
         """Always-on hard-фильтр для approved-пользователей (этап-2, фича 1).
@@ -294,34 +311,42 @@ class Pipeline:
             return False
         if user.status == UserStatus.BANNED:
             return True
+        ticket = self._storage.begin_approval_check(
+            chat_id, user_id, self._config.newcomer_threshold, allow_auto_approve=not is_bot
+        )
+        blocked = True
         try:
-            hit = await self._banlist_check(user_id)
-        except Exception:  # noqa: BLE001
-            log.exception("бан-листы на входе недоступны (chat=%s, user=%s)", chat_id, user_id)
-            return False
-        if hit is None or not hit.banned:
-            return False
-        # B-002: за время запроса админ мог одобрить участника или включить watch.
-        chat = self._storage.get_chat(chat_id)
-        if chat is None:
-            return False
-        user = self._storage.get_or_create_user(chat_id, user_id)
-        if user.status == UserStatus.APPROVED:
-            return False
-        if user.status == UserStatus.BANNED:
+            try:
+                hit = await self._banlist_check(user_id)
+            except Exception:  # noqa: BLE001
+                log.exception("бан-листы на входе недоступны (chat=%s, user=%s)", chat_id, user_id)
+                return False
+            if hit is None or not hit.banned:
+                blocked = False
+                return False
+            # B-002: за время запроса админ мог одобрить участника или включить watch.
+            chat = self._storage.get_chat(chat_id)
+            if chat is None:
+                return False
+            user = self._storage.get_or_create_user(chat_id, user_id)
+            if user.status == UserStatus.APPROVED:
+                return False
+            if user.status == UserStatus.BANNED:
+                return True
+            source = "CAS" if hit.source == "cas" else "lols"
+            decision = Decision(Action.BAN, layer=hit.source, reason=f"при входе в чат: в базе {source}")
+            # FR-029: сервисное сообщение принадлежит событию, а не спамеру.
+            # Его удаляет хендлер после всех проверок, здесь сообщения еще нет.
+            msg = IncomingMessage(chat_id=chat_id, user_id=user_id, is_bot=is_bot)
+            self._storage.log_event(chat_id, user_id, kind="check", layer=hit.source)
+            if chat.watch:
+                await self._watch_detect(msg, chat.topic_id, decision)
+            else:
+                # FR-028 задает бан на входе; action относится к спам-сообщениям.
+                await self._enforce_ban(msg, chat.topic_id, decision)
             return True
-        source = "CAS" if hit.source == "cas" else "lols"
-        decision = Decision(Action.BAN, layer=hit.source, reason=f"при входе в чат: в базе {source}")
-        # FR-029: сервисное сообщение принадлежит событию, а не спамеру.
-        # Его удаляет хендлер после всех проверок, здесь сообщения еще нет.
-        msg = IncomingMessage(chat_id=chat_id, user_id=user_id, is_bot=is_bot)
-        self._storage.log_event(chat_id, user_id, kind="check", layer=hit.source)
-        if chat.watch:
-            await self._watch_detect(msg, chat.topic_id, decision)
-        else:
-            # FR-028 задает бан на входе; action относится к спам-сообщениям.
-            await self._enforce_ban(msg, chat.topic_id, decision)
-        return True
+        finally:
+            self._storage.finish_approval_check(ticket, blocked=blocked)
 
     async def cleanup_service_message(self, chat_id: int, message_id: int) -> None:
         """FR-029: уборка не зависит от watch и не меняет результат детекции."""
