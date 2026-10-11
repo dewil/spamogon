@@ -37,4 +37,5 @@ def extract_signals(msg: IncomingMessage, stopwords: list[str]) -> Signals:
         author_name=msg.author_name or None,
         is_reply=msg.is_reply,
         reply_to_text=msg.reply_to_text or None,
+        has_media=msg.has_media,
     )

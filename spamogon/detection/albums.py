@@ -25,6 +25,7 @@ class _Group:
     ts: float = 0.0
     reported: bool = False
     spam: bool = False
+    clean_counted: bool = False
 
 
 class AlbumTracker:
@@ -83,6 +84,16 @@ class AlbumTracker:
         if g.reported:
             return False
         g.reported = True
+        return True
+
+    def claim_clean(self, chat_id: int, group_id: str) -> bool:
+        """Зачесть чистый альбом один раз за время его жизни в трекере."""
+        g = self._groups.get((chat_id, group_id))
+        if g is None:
+            return True
+        if g.spam or g.clean_counted:
+            return False
+        g.clean_counted = True
         return True
 
     def mark_spam(self, chat_id: int, group_id: str) -> None:

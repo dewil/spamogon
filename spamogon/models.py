@@ -131,3 +131,5 @@ class Signals:
     reply_to_text: str | None = None
     offenses: int | None = None
     spam_factor: float | None = None
+    # FR-030: наличие вложения независимо от пустоты подписи (media_only).
+    has_media: bool = False

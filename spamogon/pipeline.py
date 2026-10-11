@@ -149,6 +149,10 @@ class Pipeline:
                 # не дает: иначе тремя фото без подписи копится авто-approve, а
                 # дальше текст спамера проверяет только узкий hard-фильтр.
                 return
+            # FR-030: доверие за альбом начисляется только после чистой
+            # подписи; первая часть без текста не расходует этот учет.
+            if gid and not self._albums.claim_clean(msg.chat_id, gid):
+                return
             self._storage.count_clean_message(
                 msg.chat_id, msg.user_id, self._config.newcomer_threshold
             )
