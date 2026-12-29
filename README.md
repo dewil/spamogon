@@ -77,3 +77,7 @@ sudo cp deploy/spamogon.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now spamogon
 journalctl -u spamogon -f
 ```
+
+## Документация и SDD
+
+Документация ведется отдельно от git в `/home/dwl/Work/spamogon/docs`. В локальном рабочем дереве `docs` — символическая ссылка на этот каталог. Отдельный клон репозитория требует отдельного подключения документации.
